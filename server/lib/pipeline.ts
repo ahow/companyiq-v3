@@ -1444,7 +1444,22 @@ async function runFetchPhase(opts: {
       if (HIGH_VALUE_RE.test(s)) return 2;
       return 0;
     };
+    // FIX (pin starvation): manual/auto pins and known-authoritative docs ALWAYS
+    // lead the fetch order. They carry lane: pinned / lane: known in gateReason and
+    // are explicitly curated (priority -100 at discovery), so they must never be
+    // out-ranked by the URL-content heuristics below or starved by the fetch budget
+    // on doc-heavy issuers. (Observed: Michelin co145's 15MB pinned registration PDF
+    // lives on an Azure blob host — not the company domain, filename matches neither
+    // HIGH_VALUE_RE nor LOW_VALUE_RE — so it sorted to rank 0 and sank below dozens
+    // of company-domain PDFs among 167 docs, never getting fetched: content_id=NULL.)
+    // Lane/priority is framework- and company-generic; no hardcoded names.
+    const isPinnedLane = (d: typeof pendingDocs[number]): number => {
+      const gr = (((d as any).gateReason) || "").toLowerCase();
+      return (gr.includes("lane: pinned") || gr.includes("lane: known")) ? 1 : 0;
+    };
     const sortedPending = [...pendingDocs].sort((a, b) => {
+      const aPin = isPinnedLane(a), bPin = isPinnedLane(b);
+      if (aPin !== bPin) return bPin - aPin;
       const aRank = rank(a.url), bRank = rank(b.url);
       if (aRank !== bRank) return bRank - aRank;
       const aIsCompanyDomain = companyDomain && a.url.toLowerCase().includes(companyDomain) ? 1 : 0;
