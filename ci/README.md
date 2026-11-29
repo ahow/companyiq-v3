@@ -12,6 +12,7 @@ the Drizzle schema, then runs — each step mirrors a command validated locally:
 | Step | Script / command | Purpose |
 |------|------------------|---------|
 | tsc baseline gate | `ci/check-tsc-baseline.sh` | **LIST/signature gate.** Fails only if a `tsc --noEmit` diagnostic **signature** appears that is not in `ci/tsc-baseline-errors.txt` (captured from a clean `npm ci` install). Subset = PASS (removals = improvement); a new signature = FAIL and is named. Catches error-swaps a count gate would miss. |
+| ScoringProfile read ratchet | `ci/count-profile-reads.py` | **LIST/signature gate** (p1.3 branch). Fails only if a `(file, setting)` read **signature** appears that is not in `ci/profile-read-baseline.txt`. Counts `process.env.*` and per-workspace `settings.<key>` reads outside the loader; **excludes `settings.scoringProfile`** (reading the resolved profile is the target pattern) and ignores reads in comments. Subset = PASS (migrations = improvement); a new signature = FAIL and is named — catches read-swaps a count gate would miss. |
 | Test suite | `ci/run-tests.sh` | `node --import tsx --test` over all `*.test.ts` **except** those in `ci/quarantine.txt`. |
 | Hardcoded-key guard | `ci/check-no-hardcoded-keys.py` | Fails if key-shaped literals appear in `server/lib/ai-providers.ts`. |
 | Secret scan | `ci/gitleaks-scan.sh` | Pins the gitleaks version and runs 3 passes against `.gitleaks.toml`: **(1) working tree — blocking**, **(2) commit range `origin/main..HEAD` — blocking** (a secret introduced by this branch's commits fails the build even if later removed from the tree), **(3) full history — non-blocking** (pre-existing backlog, a manual purge decision — see `p0.2-provider-usage.md`). |
@@ -27,6 +28,8 @@ providers with a network-free `MockProvider` when any of those is set.
 - `tsc-baseline-errors.txt` — frozen diagnostic **signature set** (the gate; 17 unique signatures from a clean install's 66 `error TS` lines).
 - `tsc-baseline.txt` — legacy raw count (**66** from a clean install), informational only; the gate uses the signature list.
 - `check-tsc-baseline.sh` — the LIST/signature gate. Re-baseline with `bash ci/check-tsc-baseline.sh --write-baseline` after a clean `npm ci` when a legitimate tooling/version drift changes the backlog.
+- `count-profile-reads.py` — the ScoringProfile read **signature** gate (p1.3). Scans `process.env.*` and `settings.<key>` reads outside `server/lib/scoring-profile/`, excludes `settings.scoringProfile` and comment text, and fails on any `(file, setting)` signature not in the baseline. Behaviour is covered by `server/lib/profile-read-ratchet.test.ts`.
+- `profile-read-baseline.txt` — frozen read **signature set** (the gate; **583** `(file, setting)` signatures = 707 raw reads after excluding `settings.scoringProfile`, de-duplicated). Re-baseline with `python3 ci/count-profile-reads.py --write-baseline` — **but see "Baseline governance" below: a baseline change is stop-and-ask.**
 - `run-tests.sh` — the non-quarantined test runner.
 - `check-no-hardcoded-keys.py` — the ai-providers.ts key-literal guard.
 - `gitleaks-scan.sh` — the 3-pass secret scan (pins gitleaks; working-tree + commit-range blocking, full-history non-blocking).
@@ -96,6 +99,26 @@ curl -X PUT \
 > Note: the `ci` check only appears in the GitHub UI dropdown after the workflow
 > has run at least once. It was added by context name regardless; if the UI shows
 > it as "expected", it resolves once the first CI run completes on a PR.
+
+## Baseline governance (stop-and-ask)
+
+The gate baselines are deliberate, reviewed artifacts — not numbers to bump away
+a red build. **Any change to a baseline file is STOP-AND-ASK:**
+
+- `ci/profile-read-baseline.txt` (ScoringProfile read signatures)
+- `ci/tsc-baseline-errors.txt` (tsc diagnostic signatures)
+- `ci/quarantine.txt` (quarantined test files)
+
+A baseline change must be **listed in the PR description for the maintainer's
+explicit approval** — it is never raised autonomously to make CI pass. When a
+gate fails, the default is to *fix the cause* (migrate the read, fix the type
+error, de-quarantine the test). Only when the maintainer agrees the new state is
+legitimate (e.g. an intentional, reviewed read migration) is the baseline
+regenerated, in its own clearly-described commit, and called out in the PR.
+
+The scripts enforce this by construction: a normal run never rewrites a baseline;
+only the explicit `--write-baseline` flag does, and its output is meant to be
+reviewed and approved before merge.
 
 ## Interaction with Railway auto-deploy
 
