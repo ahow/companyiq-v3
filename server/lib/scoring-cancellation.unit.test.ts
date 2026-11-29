@@ -37,15 +37,28 @@ function check(name: string, cond: boolean, detail?: unknown) {
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// ─── Timer tracker (counts timers created AFTER install that are still live) ──
+// ─── Timer tracker (counts SCORING-PATH timers created AFTER install) ──────────
+// We only want to catch timers the scoring/cancellation code itself leaks
+// (watchdogs, ownership watches, abortable sleeps, operation scopes — all under
+// server/lib). Long-lived SHARED infrastructure timers are deliberately
+// excluded: the paid-call / llm-usage telemetry flushers (unref'd singletons)
+// and the pg connection-pool idle timer (node_modules/pg). Those are created
+// once during the first scoring call and intentionally persist, so counting
+// them would be a false positive. A real scoring-path leak still originates in
+// our own lib and is caught.
 const live = new Set<any>();
+const isInfraTimer = (): boolean => {
+  const s = new Error().stack || "";
+  return /node_modules[\\/](pg|pg-pool)[\\/]|paid-call-attribution|llm-usage/.test(s);
+};
 {
   const oSI = globalThis.setInterval, oCI = globalThis.clearInterval;
   const oST = globalThis.setTimeout, oCT = globalThis.clearTimeout;
-  (globalThis as any).setInterval = (fn: any, ms?: number, ...a: any[]) => { const t = oSI(fn, ms, ...a); live.add(t); return t; };
+  (globalThis as any).setInterval = (fn: any, ms?: number, ...a: any[]) => { const t = oSI(fn, ms, ...a); if (!isInfraTimer()) live.add(t); return t; };
   (globalThis as any).clearInterval = (t: any) => { live.delete(t); oCI(t); };
   (globalThis as any).setTimeout = (fn: any, ms?: number, ...a: any[]) => {
-    const t: any = oST((...x: any[]) => { live.delete(t); fn(...x); }, ms, ...a); live.add(t); return t;
+    const infra = isInfraTimer();
+    const t: any = oST((...x: any[]) => { live.delete(t); fn(...x); }, ms, ...a); if (!infra) live.add(t); return t;
   };
   (globalThis as any).clearTimeout = (t: any) => { live.delete(t); oCT(t); };
 }

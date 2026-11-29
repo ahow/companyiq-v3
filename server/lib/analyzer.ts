@@ -1,6 +1,6 @@
 import * as storage from "../storage.js";
 import { coerceDataPatterns } from "./framework-data-patterns.js";
-import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider } from "./ai-providers.js";
+import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider, isUnscoredSentinel } from "./ai-providers.js";
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
@@ -469,86 +469,6 @@ export function computeSourcingCoverage(
     sourcedMeasureRatio,
     suspect: sourcedMeasureRatio < threshold,
   };
-}
-
-// ─── RC7 (layer 2) — cross-run majority aggregation ──────────────────────────
-export interface CrossRunMajorityOutcome {
-  /** One aggregated result per measureId, binary Yes only at ≥majority agreement. */
-  results: MeasureResult[];
-  /** measureIds whose aggregated verdict was demoted away from Yes for lack of agreement. */
-  demotedMeasureIds: string[];
-  /** measureIds whose aggregated verdict is Yes (met the agreement threshold). */
-  agreedYesMeasureIds: string[];
-  runCount: number;
-  /** Number of agreeing runs required for a Yes (ceil(runCount/2), min 2 for ≥2/3 on 3 runs). */
-  requiredAgreement: number;
-}
-
-/**
- * RC7 layer 2 (OPTIONAL — gated by SCORING_CROSS_RUN_MAJORITY, default OFF).
- *
- * Given the per-measure results of N independent runs of the SAME company, score
- * a measure Yes only when at least a majority of runs independently reached Yes
- * (binary; Partial/Insufficient/No all count as not-Yes). Pure and deterministic
- * so it is unit-testable without any orchestration. The representative result for
- * a measure is taken from a run that agreed with the majority verdict (preserving
- * its quotes/evidence); when demoted away from Yes, the score is forced to 0 and
- * the verdict to "No" with a nuance noting the lack of cross-run agreement.
- *
- * This implements the aggregation only; it does NOT trigger the 3× execution.
- * Keying is purely on per-measure verdict outcomes across runs — no company,
- * framework, or measure is special-cased.
- */
-export function aggregateCrossRunMajority(runs: MeasureResult[][]): CrossRunMajorityOutcome {
-  const validRuns = (runs || []).filter((r) => Array.isArray(r));
-  const runCount = validRuns.length;
-  // ≥ majority: ceil(n/2) runs must agree, but never fewer than 2 (a single run
-  // can never establish cross-run agreement). For 3 runs this is 2 (i.e. ≥2/3).
-  const requiredAgreement = Math.max(2, Math.ceil(runCount / 2));
-
-  // Collect every measure's result across runs, keyed by measureId.
-  const byMeasure = new Map<string, MeasureResult[]>();
-  const order: string[] = [];
-  for (const run of validRuns) {
-    for (const m of run) {
-      if (!m || typeof m.measureId !== "string") continue;
-      if (!byMeasure.has(m.measureId)) { byMeasure.set(m.measureId, []); order.push(m.measureId); }
-      byMeasure.get(m.measureId)!.push(m);
-    }
-  }
-
-  const results: MeasureResult[] = [];
-  const demotedMeasureIds: string[] = [];
-  const agreedYesMeasureIds: string[] = [];
-
-  for (const measureId of order) {
-    const variants = byMeasure.get(measureId)!;
-    const yesCount = variants.filter((m) => m.verdict === "Yes").length;
-    const meetsAgreement = runCount >= 2 && yesCount >= requiredAgreement;
-
-    if (meetsAgreement) {
-      // Representative = a run that voted Yes (keeps its supporting evidence).
-      const rep = variants.find((m) => m.verdict === "Yes") || variants[0];
-      results.push({ ...rep });
-      agreedYesMeasureIds.push(measureId);
-    } else {
-      // Not enough agreement for Yes → binary No. Prefer a non-Yes variant as the
-      // representative so its (non-positive) rationale/quotes are retained.
-      const rep = variants.find((m) => m.verdict !== "Yes") || variants[0];
-      const wasYes = rep.verdict === "Yes";
-      results.push({
-        ...rep,
-        score: 0,
-        verdict: "No",
-        verdictNuance: wasYes || yesCount > 0
-          ? `Cross-run majority: only ${yesCount}/${runCount} run(s) reached Yes (needed ${requiredAgreement}).`
-          : rep.verdictNuance,
-      });
-      if (yesCount > 0) demotedMeasureIds.push(measureId);
-    }
-  }
-
-  return { results, demotedMeasureIds, agreedYesMeasureIds, runCount, requiredAgreement };
 }
 
 export interface AnalysisResult {
@@ -5170,6 +5090,37 @@ async function scoreSingleMeasurePass(opts: {
     });
 
     const parsed = extractAndParseJSON(text);
+
+    // ItemB part 2: a non-scoring (stub / mock / explicit abstain) response must
+    // NEVER be coerced into a real score. The mock-provider mode returns an
+    // explicit unscored sentinel; if we ever see it (or any future abstain
+    // sentinel) we resolve the measure to an ABSTAINED "Insufficient evidence"
+    // cell — score 0 but abstained:true, which is EXCLUDED from the
+    // answered-measures denominator (see shared/verdict.ts computeCompanyScore)
+    // rather than persisted as a real score-0 "No". This guarantees no mock run
+    // can ever write a real verdict.
+    if (isUnscoredSentinel(parsed)) {
+      return {
+        measureId: measure.measureId,
+        title: measure.title,
+        definition: measure.definition,
+        category: measure.category,
+        categoryNumber: measure.categoryNumber,
+        score: 0,
+        coverage: null,
+        confidence: "Low",
+        evidenceSummary:
+          typeof parsed.evidenceSummary === "string" && parsed.evidenceSummary.trim() !== ""
+            ? parsed.evidenceSummary
+            : "Unscored: non-scoring (stub/abstain) model response — excluded from the answered-measures denominator rather than scored \"No\".",
+        quotes: [],
+        verdict: "Insufficient evidence",
+        verdictNuance: null,
+        displayOrder: measure.displayOrder,
+        abstained: true,
+        _gradedBy: gradedBy,
+      } as MeasureResult & { _gradedBy?: string };
+    }
 
     // I45: Structured output validation — enforce expected schema fields and types.
     // If the LLM returns unexpected types, coerce to safe defaults rather than

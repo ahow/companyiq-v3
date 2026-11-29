@@ -50,15 +50,24 @@ let unhandled = 0;
 process.on("unhandledRejection", (e) => { unhandled++; console.error("UNHANDLED", e); });
 
 // ─── Timer tracker (same approach as scoring-cancellation.unit.test.ts) ──────
+// Excludes long-lived shared infrastructure timers (paid-call / llm-usage
+// telemetry flushers — unref'd singletons — and the pg connection-pool idle
+// timer in node_modules/pg) so they are not counted as scoring-path leaks. A
+// real transport/scoring leak still originates in our own lib and is caught.
 const live = new Set<any>();
 const created: any[] = [];
+const isInfraTimer = (): boolean => {
+  const s = new Error().stack || "";
+  return /node_modules[\\/](pg|pg-pool)[\\/]|paid-call-attribution|llm-usage/.test(s);
+};
 {
   const oSI = globalThis.setInterval, oCI = globalThis.clearInterval;
   const oST = globalThis.setTimeout, oCT = globalThis.clearTimeout;
-  (globalThis as any).setInterval = (fn: any, ms?: number, ...a: any[]) => { const t = oSI(fn, ms, ...a); live.add(t); created.push(t); return t; };
+  (globalThis as any).setInterval = (fn: any, ms?: number, ...a: any[]) => { const t = oSI(fn, ms, ...a); if (!isInfraTimer()) { live.add(t); created.push(t); } return t; };
   (globalThis as any).clearInterval = (t: any) => { live.delete(t); oCI(t); };
   (globalThis as any).setTimeout = (fn: any, ms?: number, ...a: any[]) => {
-    const t: any = oST((...x: any[]) => { live.delete(t); fn(...x); }, ms, ...a); live.add(t); return t;
+    const infra = isInfraTimer();
+    const t: any = oST((...x: any[]) => { live.delete(t); fn(...x); }, ms, ...a); if (!infra) live.add(t); return t;
   };
   (globalThis as any).clearTimeout = (t: any) => { live.delete(t); oCT(t); };
 }
