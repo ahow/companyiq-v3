@@ -612,6 +612,25 @@ interface AnalysisSettings {
 
 async function loadAnalysisSettings(workspaceId?: number): Promise<AnalysisSettings> {
   const settings = await storage.getSettings(workspaceId || 1);
+  return resolveAnalysisSettings(settings, process.env);
+}
+
+/**
+ * P1.3 — pure, side-effect-free resolver for the per-workspace AnalysisSettings.
+ *
+ * Extracted verbatim from the former body of `loadAnalysisSettings` so the exact
+ * precedence (workspace setting → env var → hardcoded default) for every field is
+ * available to the ScoringProfile equivalence harness as the AUTHORITATIVE legacy
+ * resolution path, WITHOUT reading the DB. `loadAnalysisSettings` now simply reads
+ * the workspace settings and delegates here, so live behaviour is byte-identical.
+ *
+ * `env` is injected so a test can resolve against a controlled environment; it
+ * defaults to `process.env` for every production caller.
+ */
+export function resolveAnalysisSettings(
+  settings: Record<string, string>,
+  env: NodeJS.ProcessEnv = process.env,
+): AnalysisSettings {
   // Cascade v2 default-on resolution (single source of truth, env-reversible).
   // Used for both the cascadeV2 field and the default arbiter selection below.
   // Precedence: workspace force-off ("false") → off; workspace force-on
@@ -620,20 +639,20 @@ async function loadAnalysisSettings(workspaceId?: number): Promise<AnalysisSetti
   // company-specific logic — a single global default.
   const cascadeV2On = settings.cascade_v2 === "false"
     ? false
-    : (settings.cascade_v2 === "true" ? true : ((process.env.CASCADE_V2 ?? "1") !== "0"));
+    : (settings.cascade_v2 === "true" ? true : ((env.CASCADE_V2 ?? "1") !== "0"));
   // Group F: retrieval-hardening, auto re-retrieval and verdict cache are now
   // DEFAULT ON (env-reversible), mirroring the cascadeV2On resolution above.
   // Precedence: workspace force-off ("false") → off; workspace force-on ("true")
   // → on; otherwise the env var (default "1"; set "0" to revert).
   const retrievalV2On = settings.retrieval_v2 === "false"
     ? false
-    : (settings.retrieval_v2 === "true" ? true : ((process.env.RETRIEVAL_V2 ?? "1") !== "0"));
+    : (settings.retrieval_v2 === "true" ? true : ((env.RETRIEVAL_V2 ?? "1") !== "0"));
   const autoReretrievalOn = settings.auto_reretrieval === "false"
     ? false
-    : (settings.auto_reretrieval === "true" ? true : ((process.env.AUTO_RERETRIEVAL ?? "1") !== "0"));
+    : (settings.auto_reretrieval === "true" ? true : ((env.AUTO_RERETRIEVAL ?? "1") !== "0"));
   const verdictCacheEnabledOn = settings.verdict_cache_enabled === "false"
     ? false
-    : (settings.verdict_cache_enabled === "true" ? true : ((process.env.VERDICT_CACHE_ENABLED ?? "1") !== "0"));
+    : (settings.verdict_cache_enabled === "true" ? true : ((env.VERDICT_CACHE_ENABLED ?? "1") !== "0"));
   return {
     ensembleScoring: settings.ensemble_scoring === "true",
     ensembleIterations: parseInt(settings.ensemble_iterations || "3"),
@@ -659,7 +678,7 @@ async function loadAnalysisSettings(workspaceId?: number): Promise<AnalysisSetti
     // global default toggled purely by env + per-workspace settings.
     scoringCascade: settings.scoring_cascade === "false"
       ? false
-      : ((process.env.SCORING_CASCADE ?? "1") !== "0" || settings.scoring_cascade === "true"),
+      : ((env.SCORING_CASCADE ?? "1") !== "0" || settings.scoring_cascade === "true"),
     cascadePrimary: settings.cascade_primary || "deepseek",
     // Cascade secondary defaults to glm-4.6-zai (z.ai NATIVE API) rather than the
     // OpenRouter-routed "glm-4.6" provider. When 6cbc2cd made the cascade the
@@ -672,7 +691,7 @@ async function loadAnalysisSettings(workspaceId?: number): Promise<AnalysisSetti
     // instead of disabling it. Env-reversible (CASCADE_SECONDARY=glm-4.6 restores
     // the OpenRouter route) and workspace-overridable (cascade_secondary setting).
     // No topic- or company-specific logic — a single global default.
-    cascadeSecondary: settings.cascade_secondary || process.env.CASCADE_SECONDARY || "glm-4.6-zai",
+    cascadeSecondary: settings.cascade_secondary || env.CASCADE_SECONDARY || "glm-4.6-zai",
     // Cascade resilience (I81) — per-stage model fallback. Defaults are SAME-MODEL,
     // independent-network-path siblings of the hot-path providers, so a fallback
     // never changes the scoring architecture or accuracy, only the route:
@@ -685,18 +704,18 @@ async function loadAnalysisSettings(workspaceId?: number): Promise<AnalysisSetti
     // Set to "" (or "none"/"off") to disable a fallback — the stage then fails-loud
     // as it did pre-I81, still bounded by the per-stage timeout below.
     // No topic- or company-specific logic — a single global default.
-    cascadePrimaryFallback: settings.cascade_primary_fallback ?? process.env.CASCADE_PRIMARY_FALLBACK ?? "openrouter",
-    cascadeSecondaryFallback: settings.cascade_secondary_fallback ?? process.env.CASCADE_SECONDARY_FALLBACK ?? "glm-4.6",
+    cascadePrimaryFallback: settings.cascade_primary_fallback ?? env.CASCADE_PRIMARY_FALLBACK ?? "openrouter",
+    cascadeSecondaryFallback: settings.cascade_secondary_fallback ?? env.CASCADE_SECONDARY_FALLBACK ?? "glm-4.6",
     // Arbiter fallback (see interface note). Default "openrouter" so the arbiter
     // stage — previously fallback-less — gets the same OpenRouter failure route as
     // primary/secondary. ""/"none"/"off" restores the pre-change fail-loud arbiter.
-    cascadeArbiterFallback: settings.cascade_arbiter_fallback ?? process.env.CASCADE_ARBITER_FALLBACK ?? "openrouter",
+    cascadeArbiterFallback: settings.cascade_arbiter_fallback ?? env.CASCADE_ARBITER_FALLBACK ?? "openrouter",
     // Per-stage wall-clock cap (ms). A stage that exceeds it is treated as failed
     // and falls back (the 2100s freeze was caused by hangs, which a throw-only
     // fallback would miss). Default 180s ≈ 36× the p50 (~5s) so it never false-
     // triggers on a healthy call, but bounds a hung provider to 180s not 2100s.
     // Env-tunable via CASCADE_STAGE_TIMEOUT_MS; 0 disables the timeout.
-    cascadeStageTimeoutMs: Math.max(0, parseInt(process.env.CASCADE_STAGE_TIMEOUT_MS || "180000", 10) || 0),
+    cascadeStageTimeoutMs: Math.max(0, parseInt(env.CASCADE_STAGE_TIMEOUT_MS || "180000", 10) || 0),
     // Cascade v2 is now ON by default (env-reversible), so the arbiter defaults
     // to gpt5-arbiter (OpenAI GPT-5 via OpenRouter) and the post-cascade
     // auto-downgrade is suppressed. Precedence for cascade_v2 (see cascadeV2
@@ -726,8 +745,8 @@ async function loadAnalysisSettings(workspaceId?: number): Promise<AnalysisSetti
     // boost is applied per-job in analyzeCompanyMeasures only when the enqueue path
     // sets boostScoringTokens (failed-company re-run). Floors at 1; bad values fall
     // back to the 6000/12000 defaults.
-    scoringMaxTokens: Math.max(1, parseInt(settings.scoring_max_tokens || process.env.SCORING_MAX_TOKENS || "6000", 10) || 6000),
-    scoringMaxTokensBoost: Math.max(1, parseInt(settings.scoring_max_tokens_boost || process.env.SCORING_MAX_TOKENS_BOOST || "12000", 10) || 12000),
+    scoringMaxTokens: Math.max(1, parseInt(settings.scoring_max_tokens || env.SCORING_MAX_TOKENS || "6000", 10) || 6000),
+    scoringMaxTokensBoost: Math.max(1, parseInt(settings.scoring_max_tokens_boost || env.SCORING_MAX_TOKENS_BOOST || "12000", 10) || 12000),
   };
 }
 
