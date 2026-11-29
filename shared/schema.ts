@@ -415,6 +415,12 @@ export const measureScores = pgTable("measure_scores", {
   modelId: text("model_id"),              // e.g. "deepseek-chat", "gpt-4o-mini"
   promptHash: text("prompt_hash"),         // SHA-256 of the scoring prompt template
   pipelineVersion: text("pipeline_version"), // git SHA or semantic version tag
+  // P1.3 ScoringProfile wiring: the resolved profile ID (e.g. "v3-current") and the
+  // sha256 over its fully-resolved values that governed THIS score. Additive &
+  // nullable — pre-wiring rows and any path that does not resolve a profile leave
+  // these NULL; never read by scoring/selection logic, provenance only.
+  scoringProfileId: text("scoring_profile_id"),
+  scoringProfileHash: text("scoring_profile_hash"),
   // Change C/D: deterministic rationale↔score consistency flags. These NEVER
   // alter the score/verdict — they route a cell to DESIGN-TIME re-adjudication
   // when the natural-language rationale disagrees with the numeric score.
@@ -556,6 +562,10 @@ export const batchRuns = pgTable("batch_runs", {
   acceptanceState: text("acceptance_state").notNull().default("pending"),
   artifactId: text("artifact_id"),
   rejectionReason: text("rejection_reason"),
+  // P1.3 ScoringProfile wiring: the resolved profile ID + hash in force for this
+  // run, resolved ONCE at batch start. Additive & nullable — provenance only.
+  scoringProfileId: text("scoring_profile_id"),
+  scoringProfileHash: text("scoring_profile_hash"),
 }, (table) => ({
   workspaceIdx: index("batch_workspace_idx").on(table.workspaceId),
   statusIdx: index("batch_status_idx").on(table.status),
