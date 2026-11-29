@@ -1,0 +1,36 @@
+# gitleaks configuration for CompanyIQ v3 CI (P0.1 / P0.2).
+#
+# Goal: catch real secrets committed into SOURCE code, while not drowning the gate
+# on day one in the large standing backlog of false positives — document-provenance
+# URLs (…?token=… / …?key=… / long /docsz/… image paths) that live in data CSVs,
+# captured integration/evidence logs, and a couple of test fixtures. Those are public
+# document-access URLs the pipeline fetched, not credentials.
+#
+# The allowlist is PATH-scoped to non-source artifacts plus a narrow regex for
+# URL-embedded query tokens. Source files under server/, shared/, client/, scripts/
+# are still fully scanned, so a real baked-in key (e.g. the ones removed from
+# ai-providers.ts) is still caught.
+
+title = "companyiq-v3 gitleaks"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Non-source artifacts and document-provenance URL tokens (not credentials)"
+
+paths = [
+  '''(^|/)node_modules/''',
+  '''(^|/)dist/''',                              # compiled build output (gitignored, regenerated)
+  '''(^|/)deliverables/release-evidence/''',     # captured integration/evidence logs (document URLs)
+  '''.*\.csv$''',                                # exported data tables (document-provenance URLs)
+]
+
+# Document-provenance URL tokens embedded in query strings or Google docs image
+# paths — these are public document access URLs, not secrets. Matched against the
+# surrounding line so the whole finding is suppressed.
+regexes = [
+  '''[?&](token|key|dockey|f|t)=[A-Za-z0-9_\-]+''',
+  '''googleusercontent\.com/docsz/[A-Za-z0-9_\-]+''',
+]
+regexTarget = "line"

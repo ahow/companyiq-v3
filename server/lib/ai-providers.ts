@@ -715,7 +715,8 @@ function initProviders() {
   providers.set("openai", openai);
 
   // Mistral (supports up to 8K output tokens by default)
-  if (!process.env.MISTRAL_API_KEY) process.env.MISTRAL_API_KEY = "su87mOP2zoe9nQmj0nQWyIbpETWovjJd";
+  // No baked-in fallback key: MISTRAL_API_KEY must come from the environment.
+  // When it is unset, collectApiKeys() returns [] and the provider reports unavailable (P0.2).
   const mistral = new OpenAICompatibleProvider({
     name: "mistral",
     model: "mistral-large-latest",
@@ -732,7 +733,8 @@ function initProviders() {
   providers.set("gemini", gemini);
 
   // MiniMax (supports up to 16K output tokens)
-  if (!process.env.MINIMAX_API_KEY) process.env.MINIMAX_API_KEY = "sk-api-25Re2DovSZz4FyuaVEX1YmEgkjLYEqSL-wQzDZnALk88MQJmdYZUg27T11hJoXdzvVoapO-l2ARhml3AdeLESQ6sMg8zJuoNGIzVCUB7Ygy_nTAWLFo4QSE";
+  // No baked-in fallback key: MINIMAX_API_KEY must come from the environment.
+  // When it is unset, collectApiKeys() returns [] and the provider reports unavailable (P0.2).
   const minimax = new OpenAICompatibleProvider({
     name: "minimax",
     model: "MiniMax-Text-01",
