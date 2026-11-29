@@ -11,7 +11,7 @@ the Drizzle schema, then runs — each step mirrors a command validated locally:
 
 | Step | Script / command | Purpose |
 |------|------------------|---------|
-| tsc baseline gate | `ci/check-tsc-baseline.sh` | Fails only if the `tsc --noEmit` diagnostic count **rises above** `ci/tsc-baseline.txt`. Freezes the standing backlog without blocking PRs on it. |
+| tsc baseline gate | `ci/check-tsc-baseline.sh` | **LIST/signature gate.** Fails only if a `tsc --noEmit` diagnostic **signature** appears that is not in `ci/tsc-baseline-errors.txt` (captured from a clean `npm ci` install). Subset = PASS (removals = improvement); a new signature = FAIL and is named. Catches error-swaps a count gate would miss. |
 | Test suite | `ci/run-tests.sh` | `node --import tsx --test` over all `*.test.ts` **except** those in `ci/quarantine.txt`. |
 | Hardcoded-key guard | `ci/check-no-hardcoded-keys.py` | Fails if key-shaped literals appear in `server/lib/ai-providers.ts`. |
 | Secret scan (tree) | `gitleaks detect --no-git` | Scans the working tree using `.gitleaks.toml`. **Blocking.** |
@@ -25,8 +25,9 @@ providers with a network-free `MockProvider` when any of those is set.
 
 - `quarantine.txt` — test files EXCLUDED by the gate (one path per line).
 - `quarantine-issues.md` — per-file tracking note + failure reason + fix ordering.
-- `tsc-baseline.txt` — frozen diagnostic count (currently **65**).
-- `check-tsc-baseline.sh` — the baseline gate.
+- `tsc-baseline-errors.txt` — frozen diagnostic **signature set** (the gate; 17 unique signatures from a clean install's 66 `error TS` lines).
+- `tsc-baseline.txt` — legacy raw count (**66** from a clean install), informational only; the gate uses the signature list.
+- `check-tsc-baseline.sh` — the LIST/signature gate. Re-baseline with `bash ci/check-tsc-baseline.sh --write-baseline` after a clean `npm ci` when a legitimate tooling/version drift changes the backlog.
 - `run-tests.sh` — the non-quarantined test runner.
 - `check-no-hardcoded-keys.py` — the ai-providers.ts key-literal guard.
 - `p0.2-provider-usage.md` — Mistral/MiniMax usage finding + key-removal notes.
