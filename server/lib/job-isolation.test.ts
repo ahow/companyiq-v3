@@ -139,7 +139,11 @@ test("Fix 4: stripFns removes all function-valued fields, preserves everything e
   assert.equal("abortCheck" in out, false);
   assert.equal("method" in out, false);
   assert.equal("arrow" in out, false);
-  // every non-function field preserved (identity, not copies, for object refs)
+  // every non-function field preserved (value-wise). stripFns now deep-rebuilds
+  // plain objects/arrays (dropping function fields at any depth), so these are
+  // value-equal copies rather than the same references. Non-plain objects
+  // (Date/Map/Set) are passed through by identity because rebuilding them would
+  // corrupt them.
   assert.equal(out.workspaceId, 1);
   assert.equal(out.name, "x");
   assert.equal(out.zero, 0);
@@ -147,13 +151,81 @@ test("Fix 4: stripFns removes all function-valued fields, preserves everything e
   assert.equal(out.nil, null);
   assert.equal("undef" in out, true);
   assert.equal(out.undef, undefined);
-  assert.equal(out.nested, nested);
-  assert.equal(out.arr, arr);
-  assert.equal(out.d, d);
+  assert.deepEqual(out.nested, nested);
+  assert.deepEqual(out.arr, arr);
+  assert.equal(out.d, d); // Date passed through by identity (clone-safe as-is)
   // input not mutated
   assert.equal(typeof (input as any).cancelCheck, "function");
   // the stripped result must actually be structured-cloneable (the real failure mode)
   assert.doesNotThrow(() => structuredClone(out));
+});
+
+// ── Fix 4 follow-up: the original stripFns was SHALLOW — it only dropped top-level
+// function fields. A function nested inside opts (opts.hooks.onProgress, a function
+// element in an array, a function deep in a config tree) survived and still made
+// structuredClone throw "could not be cloned", reproducing the exact init-send
+// failure one level down. stripFns is now DEEP: it removes function-valued fields at
+// every depth and the result is always structured-cloneable.
+test("Fix 4 (deep): stripFns removes NESTED function fields, keeps nested data clone-safe", () => {
+  const date = new Date("2026-02-02T00:00:00.000Z");
+  const map = new Map([["k", 1]]);
+  const set = new Set([1, 2, 3]);
+  const input: any = {
+    topFn: () => 1,
+    workspaceId: 7,
+    hooks: { onProgress: () => {}, onDone: function () {}, label: "cb" },
+    nested: { deep: { cb: () => {}, keep: "v", deeper: { fn: () => {}, n: 42 } } },
+    arr: [1, () => {}, { inner: () => {}, ok: true }],
+    date,
+    map,
+    set,
+  };
+  const out: any = stripFns(input as any);
+
+  // The real failure mode: a nested function must NOT make structuredClone throw.
+  assert.doesNotThrow(() => structuredClone(out), "deep-stripped object must be clone-safe");
+
+  // Function fields gone at every depth.
+  assert.equal("topFn" in out, false);
+  assert.equal("onProgress" in out.hooks, false);
+  assert.equal("onDone" in out.hooks, false);
+  assert.equal("cb" in out.nested.deep, false);
+  assert.equal("fn" in out.nested.deep.deeper, false);
+  assert.equal("inner" in out.arr[2], false);
+
+  // Non-function data preserved value-wise at every depth.
+  assert.equal(out.workspaceId, 7);
+  assert.equal(out.hooks.label, "cb");
+  assert.equal(out.nested.deep.keep, "v");
+  assert.equal(out.nested.deep.deeper.n, 42);
+  assert.equal(out.arr[0], 1);
+  assert.equal(out.arr[1], undefined); // function array element becomes undefined, index preserved
+  assert.equal(out.arr.length, 3);
+  assert.equal(out.arr[2].ok, true);
+
+  // Non-plain objects passed through by identity (rebuilding would corrupt them).
+  assert.equal(out.date, date);
+  assert.equal(out.map, map);
+  assert.equal(out.set, set);
+
+  // Input not mutated.
+  assert.equal(typeof input.topFn, "function");
+  assert.equal(typeof input.hooks.onProgress, "function");
+  assert.equal(typeof input.nested.deep.deeper.fn, "function");
+});
+
+// ── Fix 4 (deep): a self-referential (cyclic) opts object must not hang or throw;
+// the cycle is broken defensively and the result stays clone-safe.
+test("Fix 4 (deep): stripFns breaks cycles and stays clone-safe", () => {
+  const input: any = { a: 1, child: { fn: () => {} } };
+  input.self = input; // cycle
+  input.child.back = input.child; // nested cycle
+  const out: any = stripFns(input as any);
+  assert.doesNotThrow(() => structuredClone(out), "cyclic input must still produce a clone-safe result");
+  assert.equal(out.a, 1);
+  assert.equal("fn" in out.child, false);
+  assert.equal(out.self, undefined); // cycle broken
+  assert.equal(out.child.back, undefined); // nested cycle broken
 });
 
 // ── Fix 4 regression: a job dispatched with a FUNCTION field in opts (abortCheck)

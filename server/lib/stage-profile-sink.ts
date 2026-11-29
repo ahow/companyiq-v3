@@ -203,9 +203,9 @@ async function getPool(): Promise<import("pg").Pool> {
  * was opened (lazy) and safe to call repeatedly.
  */
 export async function closeStageProfilePool(): Promise<void> {
-  // Set closed FIRST so a flush racing with teardown no-ops instead of re-opening
-  // the pool (the re-open kept idle sockets alive ~30s past the suite).
-  closed = true;
+  // Stop the periodic flusher and detach the exit listeners FIRST, so nothing
+  // re-arms the timer or races the final drain below (the re-open kept idle
+  // sockets alive ~30s past the suite).
   if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
   if (onExitHook) {
     process.removeListener("SIGTERM", onExitHook);
@@ -214,6 +214,18 @@ export async function closeStageProfilePool(): Promise<void> {
     onExitHook = null;
   }
   shutdownHooked = false;
+  // FINAL DRAIN: persist every buffered stage-profile row BEFORE the pool is ended.
+  // flush() no-ops while `closed` is true, so the drain must run with `closed` STILL
+  // false; set it true only afterwards. flush() splices before it writes and never
+  // requeues, so the buffer shrinks every pass and the loop always terminates.
+  try {
+    let guard = 0;
+    while (buffer.length > 0 && guard++ < 10000) {
+      if (flushing) { await new Promise((r) => setImmediate(r)); continue; }
+      await flush();
+    }
+  } catch { /* best-effort: teardown must never throw */ }
+  closed = true;
   const p = pool;
   pool = null;
   if (!p) return;

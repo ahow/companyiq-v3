@@ -333,12 +333,10 @@ async function getUsagePool(): Promise<import("pg").Pool> {
  * pool was ever opened (lazy), and safe to call repeatedly.
  */
 export async function closeUsagePool(): Promise<void> {
-  // Set closed FIRST so a beforeExit/flush racing with teardown no-ops instead of
-  // re-opening the pool (the re-open was the source of the lingering idle sockets
-  // that kept `node --test` alive ~30s past the suite).
-  closed = true;
+  // Stop the periodic flusher and detach the exit listeners FIRST, so nothing
+  // re-arms the timer or races the final drain below. (A re-opened pool was the
+  // source of the lingering idle sockets that kept `node --test` alive ~30s.)
   if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
-  // Detach the process-exit listener so a late beforeExit cannot call flushUsage().
   if (onExitHook) {
     process.removeListener("SIGTERM", onExitHook);
     process.removeListener("SIGINT", onExitHook);
@@ -346,6 +344,21 @@ export async function closeUsagePool(): Promise<void> {
     onExitHook = null;
   }
   shutdownHooked = false;
+  // FINAL DRAIN: persist every buffered row BEFORE the pool is ended, so no
+  // cost-ledger row is ever dropped on shutdown. flushUsage() no-ops while
+  // `closed` is true, so the drain must run with `closed` STILL false; it is set
+  // true only afterwards to block any re-open. flushUsage() splices before it
+  // writes and never requeues, so the buffer shrinks every pass even if the DB is
+  // down — the loop always terminates (the guard is belt-and-suspenders).
+  try {
+    let guard = 0;
+    while (usageBuffer.length > 0 && guard++ < 10000) {
+      if (flushing) { await new Promise((r) => setImmediate(r)); continue; }
+      await flushUsage();
+    }
+  } catch { /* best-effort: teardown must never throw */ }
+  // Now block any future re-open and release the pool.
+  closed = true;
   const p = usagePool;
   usagePool = null;
   if (!p) return;
