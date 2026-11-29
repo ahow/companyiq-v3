@@ -1,4 +1,1 @@
-server/lib/job-isolation.ts	process.env.DEFECT_LEDGER_PATH =
 server/lib/process-role.ts	process.env.CIQ_PROCESS_ROLE =
-server/lib/trial-railway-driver.ts	Object.assign(process.env)
-server/lib/trial-railway-driver.ts	process.env.INT_PDF_URL =
