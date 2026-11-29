@@ -77,3 +77,25 @@ regexes = [
   '''"[A-Z][A-Z0-9_]*(API_KEY|_KEY)[0-9]*"''',
 ]
 regexTarget = "line"
+
+# ─── Allowlist 4: auto-generated scoring-profile registry — FILE+SHAPE SCOPED ─
+# server/lib/scoring-profile/registry.generated.ts is emitted ONLY by
+# ci/gen-profile-registry.py (never hand-edited) and the CI "registry freshness"
+# step regenerates + diffs it on every run, so its contents are provably exactly
+# what the generator produced from the code's setting reads — no secret value can
+# live here. Each data line is a SettingSpec object literal whose long snake_case
+# `wsKey:` / SCREAMING_SNAKE `env:` names trip the generic-api-key entropy rule
+# (e.g. "bm25_skip_summarization_below_chars"). condition="AND" scopes the
+# exception to THIS generated file AND to lines matching the generated-entry
+# shape (`{ id: "...", env: ..., wsKey: ... }`), so anything not of that shape in
+# the file — or the same strings anywhere else — is still fully scanned.
+[[allowlists]]
+description = "Setting-key/env-var NAME literals in the auto-generated, freshness-gated scoring-profile registry"
+condition = "AND"
+paths = [
+  '''(^|/)server/lib/scoring-profile/registry\.generated\.ts$''',
+]
+regexes = [
+  '''^\s*\{\s*id:\s*".*",\s*env:.*wsKey:.*''',
+]
+regexTarget = "line"
