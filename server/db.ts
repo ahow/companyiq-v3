@@ -100,6 +100,20 @@ const _diagPoolQuery = (...args: any[]): Promise<any> =>
 export const db = drizzle(pool, { schema });
 
 /**
+ * Close the main PG pool (graceful shutdown / integration-test teardown). Ends
+ * every idle client so the pool's sockets stop keeping the event loop alive, and
+ * drops it from the diagnostics registry first so the sampler never touches a
+ * closing pool. Safe to call more than once (a second pool.end() is swallowed).
+ */
+export async function closeMainPool(): Promise<void> {
+  try {
+    const { unregisterPoolForDiagnostics } = await import("./lib/pg-diag.js");
+    unregisterPoolForDiagnostics("main");
+  } catch { /* diagnostics optional */ }
+  try { await pool.end(); } catch { /* already ended */ }
+}
+
+/**
  * Auto-create tables on startup if they don't exist.
  * DDL matches shared/schema.ts exactly.
  */

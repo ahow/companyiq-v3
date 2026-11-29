@@ -304,6 +304,10 @@ let flushTimer: NodeJS.Timeout | null = null;
 let flushing = false;
 let usagePool: import("pg").Pool | null = null;
 let shutdownHooked = false;
+let closed = false;
+// Hold the exact listener reference so closeUsagePool() can detach it. A fired
+// beforeExit after close would otherwise re-open the pool via flushUsage().
+let onExitHook: (() => void) | null = null;
 
 async function getUsagePool(): Promise<import("pg").Pool> {
   if (usagePool) return usagePool;
@@ -322,7 +326,35 @@ async function getUsagePool(): Promise<import("pg").Pool> {
   return usagePool;
 }
 
+/**
+ * Close the dedicated usage pool and stop its flush timer (graceful shutdown /
+ * integration-test teardown). The flush timer is unref()'d so it never blocks exit
+ * on its own, but the pool's idle sockets do — this ends them. Safe to call when no
+ * pool was ever opened (lazy), and safe to call repeatedly.
+ */
+export async function closeUsagePool(): Promise<void> {
+  // Set closed FIRST so a beforeExit/flush racing with teardown no-ops instead of
+  // re-opening the pool (the re-open was the source of the lingering idle sockets
+  // that kept `node --test` alive ~30s past the suite).
+  closed = true;
+  if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+  // Detach the process-exit listener so a late beforeExit cannot call flushUsage().
+  if (onExitHook) {
+    process.removeListener("SIGTERM", onExitHook);
+    process.removeListener("SIGINT", onExitHook);
+    process.removeListener("beforeExit", onExitHook);
+    onExitHook = null;
+  }
+  shutdownHooked = false;
+  const p = usagePool;
+  usagePool = null;
+  if (!p) return;
+  try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("usage"); } catch { /* diagnostics optional */ }
+  try { await p.end(); } catch { /* already ended */ }
+}
+
 function ensureFlusher(): void {
+  if (closed) return; // after teardown, never re-arm the timer or re-hook exit
   if (!flushTimer) {
     flushTimer = setInterval(() => { void flushUsage(); }, FLUSH_INTERVAL_MS);
     // Telemetry must never keep the process alive on its own.
@@ -330,10 +362,10 @@ function ensureFlusher(): void {
   }
   if (!shutdownHooked) {
     shutdownHooked = true;
-    const onExit = () => { void flushUsage(); };
-    process.once("SIGTERM", onExit);
-    process.once("SIGINT", onExit);
-    process.once("beforeExit", onExit);
+    onExitHook = () => { void flushUsage(); };
+    process.once("SIGTERM", onExitHook);
+    process.once("SIGINT", onExitHook);
+    process.once("beforeExit", onExitHook);
   }
 }
 
@@ -368,6 +400,7 @@ export function __usageBufferLengthForTests(): number {
 }
 
 async function flushUsage(): Promise<void> {
+  if (closed) return; // never re-open the pool once teardown has started
   if (flushing || usageBuffer.length === 0) return;
   flushing = true;
   const batch = usageBuffer.splice(0, FLUSH_MAX_ROWS); // bound one INSERT's size

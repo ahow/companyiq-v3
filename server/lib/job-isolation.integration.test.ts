@@ -31,7 +31,7 @@
  *
  * Skips (test skipped, exit 0) when PG/Redis are unreachable unless INT_REQUIRED=1.
  */
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -168,6 +168,32 @@ function inlineCorpus(n: number): Array<{ url: string; title: string; text: stri
     text: `Section ${i + 1}. ${sentence} ${"Additional sustainability disclosure context. ".repeat(6)}`,
   }));
 }
+
+// The test's OWN handles (its raw pg.Client, test IORedis, BullMQ queue, http
+// server, tmp dir) are closed inline just before the assertions (so a failed
+// assertion can't leak them). But importing storage/worker/queue/job-isolation
+// opens SHARED, module-level resources this test never created: the main PG pool
+// (server/db.ts), the four lazy telemetry pools (usage / paid-call / run-manifest
+// / stage-profile), the redis singleton (server/redis.ts), and — if the pre-warm
+// pool was used — forked isolation children. Their idle sockets keep the event
+// loop alive, so `node --test` (correctly, WITHOUT --test-force-exit) never exits
+// and the CI step hangs to timeout. This after() hook closes them at source so the
+// test process exits on its own. Each step is isolated so one failure can't leak
+// the rest; node:test runs after() hooks even when the test fails or is skipped.
+after(async () => {
+  try {
+    const iso = await import("./job-isolation.js");
+    await iso.__testing.shutdownPool(); // SIGKILL + reap any pre-warmed isolation children
+  } catch (e: any) {
+    console.warn(`[int-teardown] shutdownPool failed: ${e?.message ?? e}`);
+  }
+  try {
+    const { shutdownAllResources } = await import("./shutdown.js");
+    await shutdownAllResources(); // main + telemetry PG pools, redis singleton, pg-diag samplers
+  } catch (e: any) {
+    console.warn(`[int-teardown] shutdownAllResources failed: ${e?.message ?? e}`);
+  }
+});
 
 test(
   "worker isolation integration: 2 concurrent jobs run in isolated forked children, write their own scores, and leave no leaked processes",
