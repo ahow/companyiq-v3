@@ -40,6 +40,7 @@ import { processDocument, inferDocumentType, PermanentFetchError, TransientFetch
 import { cacheDocumentFetch } from "./pipeline-cache.js";
 import type { PdfRecoveryOutcome } from "./processor.js";
 import { analyzeCompanyMeasures, getPromptHash, getPipelineVersion, computeSourcingCoverage, type AnalysisResult } from "./analyzer.js";
+import { resolveProfile } from "./scoring-profile/profile.js";
 import { rc2CoverageSuspectMinSourcedRatio, r2SuspectExpectedSourcingEnabled, p2CompetitorDominanceAdmissionEnabled, p2CompetitorDominanceMinRatio, p1FrameworkScopedCorpusEnabled, rc6CorpusReadinessRetryConcurrency, rc6CorpusReadinessRetryEnabled, eDeepSecondPassEnabled, eDeepSecondPassConcurrency, gMandatoryCompletenessResearchEnabled, gMandatoryCompletenessResearchConcurrency, frozenCorpusContentHashReuse, retrievalFunnelInstrumentation, scoreOnlyReplayEnabled, scoreOnlyReplayColdStartDiscoversEnabled, decideScoreOnlyReplay, frameworkLineageFreezeEnabled, freezeFrameworkKey, withSelfConsistencyVoteInTrace, scoringVoteExportEnabled,
  corpusOverlapInstrumentEnabled, canonicalDocKey,
  corpusCoverageBarFreezeEnabled, corpusCoverageBarMaxRetries, corpusCoverageRequiredCategories, decideCoverageBarFreeze,
@@ -2918,6 +2919,13 @@ async function runAnalyzePhase(opts: {
 
   // Load settings for scoring mode (needed for prompt hash stamping)
   const settings = await storage.getSettings(workspaceId);
+  // P1.3: resolve the active ScoringProfile ONCE for this (company, framework) run,
+  // from the SAME raw workspace_settings map the analyzer uses, and stamp its id +
+  // hash on every measure score below. Provenance only — the analyzer resolves its
+  // own copy for execution (loadAnalysisSettings); both resolve identically because
+  // they read the same wsSettings + env. For v3-current this is "v3-current" + its
+  // stable value hash.
+  const scoringProfile = resolveProfile({ workspaceId, wsSettings: settings, env: process.env });
   // Update status to analyzing
   await storage.updateCompany(companyId, workspaceId, { analysisStatus: "analyzing" });
 
@@ -4009,6 +4017,10 @@ async function runAnalyzePhase(opts: {
         modelId: (m as any)._gradedBy || null,
         promptHash: getPromptHash(settings.scoring_mode || "binary"),
         pipelineVersion: getPipelineVersion(),
+        // P1.3: the ScoringProfile (id + resolved-values hash) that governed this
+        // score. Additive provenance; never read by scoring/selection logic.
+        scoringProfileId: scoringProfile.id,
+        scoringProfileHash: scoringProfile.hash,
 
         // Change C/D: persist rationale↔score consistency flags for design-time
         // re-adjudication (never affects the numeric score/verdict).

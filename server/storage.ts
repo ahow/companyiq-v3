@@ -10,6 +10,7 @@ import { registrableDomainOf, classifySuggestedBucket, type SuggestedBucket } fr
 import { diagTags, getDiagContext } from "./lib/diag-context.js";
 import { frozenCorpusContentHashReuse, frameworkScopeConfigEnrichEnabled, frozenCorpusFrameworkScopedEnabled } from "./lib/scoring-fix-flags.js";
 import { enrichFrameworkScopeConfig } from "./lib/framework-scope-config.js";
+import { resolveProfile } from "./lib/scoring-profile/profile.js";
 import { type AttemptOwnership, type FenceDb, runFencedWrite, fenceLogScore, fenceLogTerminal, dispatchRevokedReason, lockJobAndBatch, claimPredicate, successCompletionPredicate, failureRecordPredicate, ownershipFromContext } from "./lib/lifecycle-fence.js";
 import {
   documentUpsertFingerprint,
@@ -1879,10 +1880,28 @@ export async function createBatchRun(workspaceId: number, frameworkId: number, t
   const effectiveDeploymentFingerprint =
     reliability?.deploymentFingerprint ?? deploymentFingerprintFromEnvironment();
 
+  // P1.3: resolve the active ScoringProfile ONCE at batch start and stamp its id +
+  // hash on the run record, so every batch is traceable to the profile (and the
+  // exact resolved values, via the hash) that governed it. Resolved from the same
+  // workspace_settings + env the analyzer reads. Additive provenance; a resolution
+  // failure must never block starting a batch.
+  let scoringProfileId: string | null = null;
+  let scoringProfileHash: string | null = null;
+  try {
+    const wsSettings = await getSettings(workspaceId);
+    const profile = resolveProfile({ workspaceId, wsSettings, env: process.env });
+    scoringProfileId = profile.id;
+    scoringProfileHash = profile.hash;
+  } catch (profileErr: any) {
+    console.warn(`[batch-run] scoring-profile stamping skipped for ws=${workspaceId}: ${profileErr?.message || profileErr}`);
+  }
+
   try {
     const [batch] = await db.insert(schema.batchRuns).values({
       workspaceId,
       reliabilityRunId: reliability?.runId,
+      scoringProfileId,
+      scoringProfileHash,
       runKey: reliability?.runKey,
       testCycleId: reliability?.testCycleId,
       batteryLabel: reliability?.batteryLabel,

@@ -19,6 +19,7 @@ import { isSemanticHybridEnabled, isEmbeddingConfigured, embedTextsCached, cosin
 // PR 1 · Change 4: auto re-retrieval on Low-confidence cells (behind autoReretrieval flag).
 import { runTargetedReretrieval, type RetrievalReviewQueue, type ReretrievalResult } from "./retrieval-review-queue.js";
 import type { Company, TrustedSource } from "../../shared/schema.js";
+import { resolveProfile, type ScoringProfile } from "./scoring-profile/profile.js";
 import { normalizeVerdict, normalizedScore } from "../../shared/verdict.js";
 import { discoverCompanyTerminology, flattenTerms, type TerminologyMap } from "./terminology-discovery.js";
 import { deriveTopicLexicon } from "./topic-lexicon.js";
@@ -608,11 +609,76 @@ interface AnalysisSettings {
   // for that one job so the largest rationales fit. Framework/company-agnostic.
   scoringMaxTokens: number;
   scoringMaxTokensBoost: number;
+  // P1.3 ScoringProfile wiring: the immutable profile resolved ONCE at job start
+  // (per-workspace: workspace_settings.scoring_profile_id → env SCORING_PROFILE_ID
+  // → "v3-current"). Threaded explicitly into the scoring stages so the pass count
+  // and per-stage retry budget come from the pinned profile rather than directly
+  // from process.env. OPTIONAL: `resolveAnalysisSettings` stays pure and leaves it
+  // undefined (so the equivalence harness never touches the DB); the impure
+  // `loadAnalysisSettings` attaches it. For v3-current the profile reproduces the
+  // exact legacy env values, so every live path stays byte-identical.
+  scoringProfile?: ScoringProfile;
+}
+
+/** P1.3 — the subset of scoring knobs the execution path reads from the active
+ *  ScoringProfile. Resolved via {@link resolveScoringKnobs}, which is the SINGLE
+ *  consumer: with a profile present every value comes from the pinned profile; with
+ *  none it falls back to the legacy env reads, byte-identical to the pre-wiring code.
+ *  `selfConsistencyPasses` and `retryBudgetPerStage` are consumed end-to-end in the
+ *  real scoring path (pass loop + completeScoring retry budget). The remaining P0.6
+ *  caps are resolved here too so a non-current profile is demonstrably read, and are
+ *  threaded to the provider layer as those caps gain enforcement. */
+export interface ScoringKnobs {
+  selfConsistencyPasses: number;
+  retryBudgetPerStage: number;
+  reasoningEffort: string;
+  scoringArbiterOutputMaxTokens: number;
+  glmThinkingDisabled: boolean;
+}
+
+/**
+ * Resolve the scoring knobs the execution path consumes. The ONE place profile vs
+ * legacy is decided, so wiring is testable in isolation.
+ *
+ * With a profile: every field comes from `profile.get(...)`. For `v3-current` these
+ * reproduce the legacy env reads exactly (the profile's `resolveLegacy`), so live
+ * behaviour is unchanged; for `v3-2` they return the pinned fixed values (e.g.
+ * retryBudgetPerStage 4→3) — this is what proves a non-current profile is read.
+ *
+ * Without a profile (direct callers / older tests): the legacy env reads, matching
+ * the pre-wiring code byte-for-byte.
+ */
+export function resolveScoringKnobs(
+  profile: ScoringProfile | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): ScoringKnobs {
+  if (profile) {
+    return {
+      selfConsistencyPasses: profile.get<number>("selfConsistencyPasses"),
+      retryBudgetPerStage: profile.get<number>("retryBudgetPerStage"),
+      reasoningEffort: profile.get<string>("reasoningEffort"),
+      scoringArbiterOutputMaxTokens: profile.get<number>("scoringArbiterOutputMaxTokens"),
+      glmThinkingDisabled: profile.get<boolean>("glmThinkingDisabled"),
+    };
+  }
+  return {
+    selfConsistencyPasses: Math.max(1, parseInt(env.SCORING_SELF_CONSISTENCY || "3", 10) || 3),
+    retryBudgetPerStage: parseInt(env.SCORING_PROVIDER_RETRIES || "4", 10) || 4,
+    reasoningEffort: "default",
+    scoringArbiterOutputMaxTokens: 0,
+    glmThinkingDisabled: (env.GLM_THINKING || "") === "disabled",
+  };
 }
 
 async function loadAnalysisSettings(workspaceId?: number): Promise<AnalysisSettings> {
-  const settings = await storage.getSettings(workspaceId || 1);
-  return resolveAnalysisSettings(settings, process.env);
+  const wsId = workspaceId || 1;
+  const settings = await storage.getSettings(wsId);
+  const resolved = resolveAnalysisSettings(settings, process.env);
+  // P1.3: resolve the immutable profile ONCE here (job start), from the SAME raw
+  // workspace_settings map, and attach it. Kept out of the pure resolver so the
+  // equivalence harness can compare resolver output without a profile dependency.
+  resolved.scoringProfile = resolveProfile({ workspaceId: wsId, wsSettings: settings, env: process.env });
+  return resolved;
 }
 
 /**
@@ -3474,6 +3540,7 @@ export async function analyzeCompanyMeasures(opts: {
             scoringMode: settings.scoringMode,
             framework,
             scoringMaxTokens: settings.scoringMaxTokens,
+            scoringProfile: settings.scoringProfile,
           });
         },
       });
@@ -3769,6 +3836,7 @@ export async function analyzeCompanyMeasures(opts: {
                       scoringMode: settings.scoringMode,
                       framework,
                       scoringMaxTokens: settings.scoringMaxTokens,
+                      scoringProfile: settings.scoringProfile,
                     });
               sampledVerdicts.push(String(sample.verdict ?? ""));
             }
@@ -3873,6 +3941,7 @@ export async function analyzeCompanyMeasures(opts: {
                   scoringMode: settings.scoringMode,
                   framework,
                   scoringMaxTokens: settings.scoringMaxTokens,
+                  scoringProfile: settings.scoringProfile,
                 });
               }
               // Verify provenance of any quotes against the deep evidence.
@@ -4818,6 +4887,15 @@ async function scoreSingleMeasure(opts: {
   // loadAnalysisSettings; boosted on failed-company re-run). Flows unchanged through
   // the {...opts} spreads into scoreSingleMeasurePass. Falls back to 6000 when absent.
   scoringMaxTokens?: number;
+  // P1.3: the active ScoringProfile (resolved at job start). Threaded here so the
+  // pass count (P2.1) and the per-stage retry budget (P2.3) come from the pinned
+  // profile. Flows onward to scoreSingleMeasurePass via the {...opts} spreads.
+  scoringProfile?: ScoringProfile;
+  // P1.3 (P2.1): explicit pass-count override. The cascade sets this to 1 to run a
+  // single pass per stage WITHOUT mutating process.env.SCORING_SELF_CONSISTENCY
+  // (the former global mutation was a concurrency hazard). When set it wins over the
+  // profile/legacy pass count.
+  passesOverride?: number;
 }): Promise<MeasureResult> {
   const { companyName, measure, scoringMode } = opts;
   const usePartial = scoringMode === "partial";
@@ -4869,9 +4947,13 @@ async function scoreSingleMeasure(opts: {
 
   // Self-consistency: run N passes on the SAME provider (no silent cross-model
   // fallback) and take the majority verdict. This bounds the residual best-effort
-  // -seed noise that drives cross-run volatility. N is env-tunable; default 3.
-  // Set SCORING_SELF_CONSISTENCY=1 to disable (single pass).
-  const passes = Math.max(1, parseInt(process.env.SCORING_SELF_CONSISTENCY || "3", 10));
+  // -seed noise that drives cross-run volatility.
+  // P1.3 (P2.1): the pass count comes from an explicit override (the cascade, which
+  // runs one pass per stage) or the active ScoringProfile's `selfConsistencyPasses`.
+  // For v3-current the profile reproduces Math.max(1, SCORING_SELF_CONSISTENCY||3),
+  // so this is byte-identical to the former direct env read; a non-current profile
+  // (or a direct caller passing no profile → legacy env read) selects a different N.
+  const passes = opts.passesOverride ?? resolveScoringKnobs(opts.scoringProfile).selfConsistencyPasses;
 
   // WS4: attach the canonical-rule trace to every scored result (identity,
   // version, source field, clauses used, decision basis). Pure/deterministic;
@@ -5019,6 +5101,10 @@ async function scoreSingleMeasurePass(opts: {
   // Job-lifecycle F1: scoring max-output-token budget for the completeScoring call
   // below (default 6000; boosted to scoringMaxTokensBoost on failed-company re-run).
   scoringMaxTokens?: number;
+  // P1.3 (P2.3): the active ScoringProfile — its `retryBudgetPerStage` becomes the
+  // completeScoring per-stage retry budget. Flows in via the {...opts} spreads from
+  // scoreSingleMeasure. For v3-current it reproduces SCORING_PROVIDER_RETRIES||4.
+  scoringProfile?: ScoringProfile;
 }): Promise<MeasureResult> {
   const { companyName, companyId, measure, evidenceText, terminology, topicDescription, provider, providerIndex, temporalWarning, scoringMode, framework } = opts;
 
@@ -5105,6 +5191,10 @@ async function scoreSingleMeasurePass(opts: {
       // failed-company re-run. 6000 remains the hard fallback when unthreaded.
       maxTokens: opts.scoringMaxTokens ?? 6000,
       seed,
+      // P1.3 (P2.3): per-stage retry budget from the active profile. For v3-current
+      // (and when no profile is threaded) this equals SCORING_PROVIDER_RETRIES||4,
+      // byte-identical to completeScoring's own legacy read; v3-2 caps it at 3.
+      retries: resolveScoringKnobs(opts.scoringProfile).retryBudgetPerStage,
       logMeta: { measureId: measure.measureId },
     });
 
@@ -5407,6 +5497,7 @@ async function scoreWithEnsemble(opts: {
       scoringMode: settings.scoringMode,
       framework,
       scoringMaxTokens: settings.scoringMaxTokens,
+      scoringProfile: settings.scoringProfile,
     });
     results.push(result);
   }
@@ -5684,20 +5775,21 @@ async function scoreWithCascade(opts: {
   // triple self-consistency per stage would be 9 calls/measure and wasteful).
   const scoreOne = async (provider: string): Promise<MeasureResult> => {
     assertDispatchAllowed(`scoring:cascade ${provider}`);
-    const prev = process.env.SCORING_SELF_CONSISTENCY;
-    process.env.SCORING_SELF_CONSISTENCY = "1";
-    try {
-      const result = await scoreSingleMeasure({
-        companyName, companyId, measure, evidenceText, terminology,
-        topicDescription, provider, temporalWarning,
-        scoringMode: settings.scoringMode, framework,
-        scoringMaxTokens: settings.scoringMaxTokens,
-      });
-      return gateOne(result);
-    } finally {
-      if (prev === undefined) delete process.env.SCORING_SELF_CONSISTENCY;
-      else process.env.SCORING_SELF_CONSISTENCY = prev;
-    }
+    // P1.3 (P2.1): request a SINGLE pass per cascade stage via an explicit override
+    // instead of mutating the shared process.env.SCORING_SELF_CONSISTENCY. The former
+    // global mutation raced concurrent measures (the env would flip to "1" for the
+    // whole process mid-run); passing passesOverride keeps the exact 1-pass-per-stage
+    // behaviour with no shared-state side effect. The active profile still flows so
+    // each stage's completeScoring uses the profile's per-stage retry budget.
+    const result = await scoreSingleMeasure({
+      companyName, companyId, measure, evidenceText, terminology,
+      topicDescription, provider, temporalWarning,
+      scoringMode: settings.scoringMode, framework,
+      scoringMaxTokens: settings.scoringMaxTokens,
+      scoringProfile: settings.scoringProfile,
+      passesOverride: 1,
+    });
+    return gateOne(result);
   };
 
   // Stage 1 + Stage 2 in parallel (each is one LLM call; run concurrently to halve

@@ -1281,9 +1281,14 @@ export async function completeScoring(
     signal?: AbortSignal;
     // Log attribution only ([SCORING-REQ]); never sent to the provider.
     logMeta?: ScoringReqLogMeta;
+    // P1.3 ScoringProfile wiring (P2.3): per-stage retry budget, resolved from the
+    // active profile ("retryBudgetPerStage") and threaded by the scoring path. When
+    // omitted the legacy env read (SCORING_PROVIDER_RETRIES || 4) applies, so
+    // v3-current — whose profile reproduces that exact value — stays byte-identical.
+    retries?: number;
   }
 ): Promise<{ text: string; provider: string; model: string }> {
-  const { signal: explicitSignal, logMeta, ...reqOpts } = opts;
+  const { signal: explicitSignal, logMeta, retries: retriesOpt, ...reqOpts } = opts;
   // Attempt-scoped cancellation. Inert (no signal, no gates, no logs) outside a
   // worker attempt, so scripts/routes keep the exact previous behaviour.
   const ctx = getDiagContext();
@@ -1311,7 +1316,12 @@ export async function completeScoring(
       return { ...result, model: p?.model || result.provider };
     }
     const primary = getProvider(providerName);
-    const retries = parseInt(process.env.SCORING_PROVIDER_RETRIES || "4", 10);
+    // P1.3: prefer the profile-resolved per-stage retry budget when the scoring
+    // path threads one; otherwise fall back to the legacy env read (identical for
+    // v3-current). Guard against a non-positive/NaN override.
+    const retries = (typeof retriesOpt === "number" && retriesOpt > 0)
+      ? retriesOpt
+      : parseInt(process.env.SCORING_PROVIDER_RETRIES || "4", 10);
     const errors: string[] = [];
     let lastFailureClass: ProviderFailureClass = "application_error";
     if (primary?.isAvailable()) {
