@@ -116,8 +116,14 @@ jobs:
       - name: ScoringProfile read ratchet (fails only if reads rise above baseline)
         run: python3 ci/count-profile-reads.py
 
+      - name: process.env write gate (fails only on NEW env writes in production code)
+        run: python3 ci/check-env-writes.py
+
       - name: Run non-quarantined test suite
         run: bash ci/run-tests.sh
+
+      - name: ScoringProfile characterisation coverage gate ("not migrated until it passes")
+        run: python3 ci/check-characterisation.py
 
       - name: Guard against hardcoded API keys in ai-providers.ts
         run: python3 ci/check-no-hardcoded-keys.py
