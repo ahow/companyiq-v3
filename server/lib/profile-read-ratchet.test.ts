@@ -11,6 +11,15 @@
 //      the resolved profile is the migration target, not a violation.
 //   3. Reads mentioned only in comments are ignored.
 //   4. A genuinely new per-workspace settings.<key> read still FAILS.
+//
+// TYPE-AWARE env detection (ci/profile-read-scan.ts, TypeScript compiler API).
+// The gate no longer matches only the literal `process.env.X`; it flags every
+// property read on a value TYPED NodeJS.ProcessEnv, however it is reached:
+//   5. An aliased binding `const e = process.env; e.NEW_FLAG` must FAIL.
+//   6. A defaulted param `function f(env = process.env) { env.NEW_FLAG }`
+//      must FAIL.
+//   7. A constant key `process.env[SOME_CONST]` is resolved to the literal and
+//      must FAIL when that constant is new.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -104,4 +113,62 @@ test("PASSES when a read is removed (subset of baseline)", () => {
   );
   const { status, out } = runGate(root, baseline);
   assert.equal(status, 0, out);
+});
+
+
+test("FAILS when a new env read reaches env through an aliased binding", () => {
+  // `const e = process.env; e.NEW_FLAG` — the literal `process.env.NEW_FLAG`
+  // never appears, but `e` is typed NodeJS.ProcessEnv so the read must be caught.
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "const e = process.env;\nexport const x = e.NEW_FLAG;\n" },
+    ["server/lib/a.ts\tprocess.env.OLD_KEY"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /process\.env\.NEW_FLAG/);
+});
+
+test("FAILS when a new env read reaches env through a defaulted parameter", () => {
+  // `function f(env = process.env) { return env.NEW_FLAG }` — `env` defaults to
+  // process.env, so it is typed NodeJS.ProcessEnv and the read must be caught.
+  const { root, baseline } = fixture(
+    {
+      "server/lib/a.ts":
+        "export function f(env = process.env) {\n  return env.NEW_FLAG;\n}\n",
+    },
+    ["server/lib/a.ts\tprocess.env.OLD_KEY"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /process\.env\.NEW_FLAG/);
+});
+
+test("FAILS when a new env read uses a constant key (resolved to the literal)", () => {
+  // `process.env[SOME_CONST]` with SOME_CONST a string-literal constant — the
+  // key is resolved to its literal value, so a NEW constant key is flagged.
+  const { root, baseline } = fixture(
+    {
+      "server/lib/a.ts":
+        'const SOME_CONST = "NEW_RESOLVED";\nexport const y = process.env[SOME_CONST];\n',
+    },
+    ["server/lib/a.ts\tprocess.env.OLD_KEY"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /process\.env\.NEW_RESOLVED/);
+});
+
+test("records a fully dynamic key once per file as process.env.<dynamic>", () => {
+  // `process.env[name]` where `name` is a parameter cannot be resolved — it is
+  // recorded as a single per-file `<dynamic>` signature, and a new one FAILS.
+  const { root, baseline } = fixture(
+    {
+      "server/lib/a.ts":
+        "export function g(name: string) {\n  return process.env[name];\n}\n",
+    },
+    ["server/lib/a.ts\tprocess.env.OLD_KEY"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /process\.env\.<dynamic>/);
 });

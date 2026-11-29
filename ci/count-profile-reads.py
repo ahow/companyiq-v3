@@ -52,6 +52,7 @@ import re
 import os
 import sys
 import glob
+import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ROOT = os.path.dirname(HERE)
@@ -63,8 +64,18 @@ EXCLUDE_DIR = os.path.join("server", "lib", "scoring-profile")
 # Reading the resolved profile is the migration TARGET, not a violation.
 EXCLUDED_TOKENS = {"settings.scoringProfile"}
 
-ENV_RE = re.compile(r"process\.env\.([A-Z][A-Z0-9_]*)")
-ENV_BR_RE = re.compile(r"process\.env\[\s*['\"]([A-Z][A-Z0-9_]*)['\"]\s*\]")
+# ── ENV READS are now TYPE-AWARE ──────────────────────────────────────────────
+# The `process.env.*` signatures are produced by ci/profile-read-scan.ts (the
+# TypeScript compiler API), NOT by regex here. The checker flags every property
+# read on a value typed NodeJS.ProcessEnv — including aliased bindings
+# (`const e = process.env; e.X`), defaulted params
+# (`function f(env = process.env) { env.X }`), constant keys
+# (`process.env[CONST]`, resolved to the literal) and fully dynamic keys
+# (`process.env[name]`, recorded once per file as `process.env.<dynamic>`).
+# This file shells out to that scanner and unions its env signatures with the
+# per-workspace `settings.<key>` signatures below. See env_signatures().
+ENV_SCAN = os.path.join(HERE, "profile-read-scan.ts")
+
 # per-workspace settings map reads: settings.foo_bar / settings["foo_bar"]
 WS_RE = re.compile(r"\bsettings\.([a-z][a-zA-Z0-9_]*)")
 WS_BR_RE = re.compile(r"\bsettings\[\s*['\"]([a-z_][a-zA-Z0-9_]*)['\"]\s*\]")
@@ -131,23 +142,52 @@ def source_files(root):
     return sorted(files)
 
 
-def signatures(root):
-    """Return the sorted, de-duplicated set of `relpath\\ttoken` signatures."""
+def env_signatures(root):
+    """Type-aware `process.env.*` signatures from ci/profile-read-scan.ts.
+
+    The TypeScript compiler API resolves the true type of every member read, so
+    aliased bindings / defaulted params / constant & dynamic keys are all caught
+    (regex could only see the literal `process.env.X`). Each line is already a
+    `relpath\\ttoken` signature. A non-zero exit here is a HARD FAIL (exit 2) —
+    we must never silently drop env coverage.
+    """
+    try:
+        proc = subprocess.run(
+            ["node", "--import", "tsx", ENV_SCAN, "--root", root],
+            cwd=DEFAULT_ROOT, capture_output=True, text=True,
+        )
+    except FileNotFoundError:
+        print("::error::node not found — the type-aware env scanner requires Node + tsx",
+              file=sys.stderr)
+        sys.exit(2)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        print("::error::ci/profile-read-scan.ts failed (exit %d)" % proc.returncode,
+              file=sys.stderr)
+        sys.exit(2)
+    return {ln for ln in proc.stdout.splitlines() if ln.strip()}
+
+
+def settings_signatures(root):
+    """Textual per-workspace `settings.<key>` signatures (comments stripped)."""
     sigs = set()
     for f in source_files(root):
         rel = os.path.relpath(f, root)
         with open(f) as fh:
             text = strip_comments(fh.read())
         tokens = set()
-        for name in ENV_RE.findall(text) + ENV_BR_RE.findall(text):
-            tokens.add("process.env." + name)
         for name in WS_RE.findall(text) + WS_BR_RE.findall(text):
             tokens.add("settings." + name)
         for tok in tokens:
             if tok in EXCLUDED_TOKENS:
                 continue
             sigs.add("%s\t%s" % (rel, tok))
-    return sorted(sigs)
+    return sigs
+
+
+def signatures(root):
+    """Sorted, de-duplicated `relpath\\ttoken` set: type-aware env ∪ settings."""
+    return sorted(env_signatures(root) | settings_signatures(root))
 
 
 def read_baseline(path):
