@@ -63,3 +63,81 @@ export function isProcessEnvType(checker: ts.TypeChecker, expr: ts.Expression): 
   }
   return s === "ProcessEnv" || s === "NodeJS.ProcessEnv";
 }
+
+/** Is `expr` the GLOBAL Node `process` object (as in `process.env`)?
+ *  Accepts the bare global `process` (type `Process` / `NodeJS.Process`) and
+ *  `globalThis.process`. Rejects a local variable that merely shadows the name. */
+function isNodeProcessObject(checker: ts.TypeChecker, expr: ts.Expression): boolean {
+  if (ts.isIdentifier(expr) && expr.text === "process") {
+    let s = "";
+    try {
+      s = checker.typeToString(checker.getTypeAtLocation(expr));
+    } catch {
+      s = "";
+    }
+    return s === "Process" || s === "NodeJS.Process";
+  }
+  // globalThis.process / global.process
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    expr.name.text === "process" &&
+    ts.isIdentifier(expr.expression) &&
+    (expr.expression.text === "globalThis" || expr.expression.text === "global")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Does `expr` resolve to the GLOBAL `process.env` binding — as opposed to a LOCAL
+ *  copy/variable that merely has type `NodeJS.ProcessEnv`?
+ *
+ *  Used by the WRITE gate: a write to the global environment is the anti-pattern we
+ *  police, but a write to a fresh copy (`const e = { ...process.env }; e.X = ...`,
+ *  the env object built for `fork()`/`spawn()`) is harmless and must NOT be flagged.
+ *  Type alone cannot tell them apart (both are `ProcessEnv`), so we resolve the
+ *  written object through its symbol/declaration:
+ *
+ *    process.env.X = ...                          -> true  (direct global access)
+ *    const e = process.env;      e.X = ...        -> true  (alias of the global)
+ *    const e = { ...process.env }; e.X = ...      -> FALSE (fresh copy)
+ *    const e = structuredClone(process.env); ...  -> FALSE (fresh copy)
+ *    function f(env = process.env) { env.X = ... } -> FALSE (parameter: a caller may
+ *                                                     pass a copy, so a write to the
+ *                                                     binding is not *definitely* global)
+ */
+export function isGlobalProcessEnv(
+  checker: ts.TypeChecker,
+  expr: ts.Expression,
+  depth = 0,
+): boolean {
+  if (depth > 16) return false;
+  // Direct: process.env  (or process["env"], globalThis.process.env)
+  if (ts.isPropertyAccessExpression(expr) && expr.name.text === "env") {
+    return isNodeProcessObject(checker, expr.expression);
+  }
+  if (
+    ts.isElementAccessExpression(expr) &&
+    expr.argumentExpression &&
+    ts.isStringLiteralLike(expr.argumentExpression) &&
+    expr.argumentExpression.text === "env"
+  ) {
+    return isNodeProcessObject(checker, expr.expression);
+  }
+  // Aliased binding: `const e = process.env; e.X = ...` — resolve the declaration
+  // and recurse into its initializer. A fresh object literal / spread / call result
+  // is NOT the global, so the recursion returns false for copies.
+  if (ts.isIdentifier(expr)) {
+    const sym = checker.getSymbolAtLocation(expr);
+    const decls = sym?.getDeclarations() ?? [];
+    for (const d of decls) {
+      // A `const e = <init>` alias chains to its initializer; a parameter binding
+      // (even one defaulting to process.env) is treated as NOT global — see doc above.
+      if (ts.isVariableDeclaration(d) && d.initializer && !ts.isParameter(d)) {
+        return isGlobalProcessEnv(checker, d.initializer, depth + 1);
+      }
+    }
+    return false;
+  }
+  return false;
+}

@@ -9,8 +9,12 @@
  * scoring path formerly set `process.env.SCORING_SELF_CONSISTENCY` per call). A
  * profile is passed explicitly; it must never be smuggled through process.env.
  *
- * WRITE FORMS DETECTED (type-aware — the object must be typed NodeJS.ProcessEnv,
- * so aliased bindings `const e = process.env; e.X = ...` are caught too):
+ * WRITE FORMS DETECTED (type-aware AND binding-aware): a write is flagged ONLY when
+ * the written object RESOLVES to the GLOBAL `process.env` (ts-env-ast.ts::
+ * isGlobalProcessEnv). A write to a LOCAL copy that merely has type NodeJS.ProcessEnv
+ * (`const e = { ...process.env }; e.X = ...`, the env built for fork()/spawn()) is
+ * NOT flagged; an aliased binding of the global itself (`const e = process.env;
+ * e.X = ...`) IS flagged (its declaration chains back to the global):
  *   process.env.X = ...          -> token `process.env.X =`
  *   process.env["X"] = ...       -> token `process.env.X =`
  *   process.env[CONST] = ...     -> const resolved to its literal
@@ -25,6 +29,7 @@
  *   - any `scripts/` path segment    (one-off scripts, e.g. server/scripts/*)
  *   - ci/                            (CI tooling; not under server/shared anyway)
  *   - server/lib/scoring-profile/    (the loader package)
+ *   - EXCLUDE_FILES (below)          (script-like harness kept under server/lib/)
  * Mirrors the read ratchet's exclusion philosophy, plus the explicit tests/scripts
  * carve-out for env writes.
  *
@@ -39,13 +44,25 @@
 import ts from "typescript";
 import path from "path";
 import fs from "fs";
-import { isWrite, resolveKey, isProcessEnvType } from "./ts-env-ast.js";
+import { isWrite, resolveKey, isGlobalProcessEnv } from "./ts-env-ast.js";
 
 const SCRIPT_DIR = path.dirname(new URL(import.meta.url).pathname);
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
 
 const EXCLUDE_DIR = path.join("server", "lib", "scoring-profile");
 const SCAN_BASES = ["server", "shared"];
+
+/**
+ * Manually-run trial harness that lives under server/lib/ for historical reasons
+ * but is script-like: it is invoked directly (`npx tsx server/lib/trial-railway-driver.ts`)
+ * and never imported by production code, so its global-process.env mutations
+ * (Object.assign(process.env, …) + process.env.INT_PDF_URL = …) are the same kind
+ * of one-off setup the `scripts/` carve-out already permits. It is excluded here by
+ * path rather than moved to server/scripts/, because the move would relocate its 10
+ * baselined profile-READ signatures to a new path and break the frozen read ratchet
+ * (ci/profile-read-baseline.txt). Same scope effect, no read-baseline churn.
+ */
+const EXCLUDE_FILES = new Set([path.join("server", "lib", "trial-railway-driver.ts")]);
 
 function parseArgs(argv: string[]): { root: string } {
   let root = REPO_ROOT;
@@ -84,6 +101,7 @@ function scanFiles(root: string): string[] {
         if (segs.includes("scripts")) continue; // one-off scripts carve-out
         if (segs[0] === "ci") continue;
         if (rel.startsWith(EXCLUDE_DIR + path.sep)) continue;
+        if (EXCLUDE_FILES.has(rel)) continue; // explicit script-like harness carve-out
         out.push(p);
       }
     }
@@ -134,7 +152,7 @@ function main() {
     const visit = (n: ts.Node) => {
       // assignment / delete writes: process.env.X = ... , delete process.env.X
       if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
-        if (isWrite(n) && isProcessEnvType(checker, n.expression)) {
+        if (isWrite(n) && isGlobalProcessEnv(checker, n.expression)) {
           const key = resolveKey(n, checker);
           const isDelete = n.parent && ts.isDeleteExpression(n.parent);
           sigs.add(
@@ -147,7 +165,7 @@ function main() {
       // Object.assign(process.env, {...}) — a bulk write.
       if (ts.isCallExpression(n)) {
         const target = objectAssignTarget(n);
-        if (target && isProcessEnvType(checker, target)) {
+        if (target && isGlobalProcessEnv(checker, target)) {
           sigs.add(`${rel}\tObject.assign(process.env)`);
         }
       }

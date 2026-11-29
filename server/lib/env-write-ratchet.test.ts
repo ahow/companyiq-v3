@@ -10,10 +10,14 @@
 //   3. `delete process.env.X` is detected as a write.
 //   4. `Object.assign(process.env, {...})` is detected as a write.
 //   5. An aliased binding `const e = process.env; e.X = ...` is detected
-//      (type-aware — the literal `process.env.X =` never appears).
-//   6. Files under a `scripts/` segment and `*.test.ts` files are EXCLUDED
+//      (binding-aware — the alias resolves to the global; the literal
+//      `process.env.X =` never appears).
+//   6. A LOCAL copy `const e = { ...process.env }; e.X = ...` (and a parameter
+//      typed NodeJS.ProcessEnv) is NOT flagged — it does not resolve to the
+//      global process.env, so mutating it is harmless (global-vs-local).
+//   7. Files under a `scripts/` segment and `*.test.ts` files are EXCLUDED
 //      (the tests/scripts carve-out) — a write there does NOT fail the gate.
-//   7. A READ (process.env.X) is NOT a write — reads never fail this gate.
+//   8. A READ (process.env.X) is NOT a write — reads never fail this gate.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -95,6 +99,46 @@ test("detects a write through an aliased binding (type-aware)", () => {
   const { status, out } = runGate(root, baseline);
   assert.equal(status, 1, out);
   assert.match(out, /process\.env\.NEW_FLAG =/);
+});
+
+test("does NOT flag a write to a LOCAL {...process.env} copy (global vs local)", () => {
+  // The env object built for fork()/spawn(): `const e = { ...process.env }; e.X = ...`.
+  // `e` has type NodeJS.ProcessEnv but is a fresh object, NOT the global process.env,
+  // so mutating it is harmless and must NOT fail the gate. This is the core
+  // global-vs-local distinction (isGlobalProcessEnv) that type alone cannot make —
+  // contrast with the aliased-binding test above, which IS caught.
+  const { root, baseline } = fixture(
+    {
+      "server/lib/a.ts":
+        "const e: NodeJS.ProcessEnv = { ...process.env };\n" +
+        "e.CHILD_FLAG = 'x';\n" +
+        "e['CHILD_FLAG2'] = 'y';\n" +
+        "export const child = e;\n",
+    },
+    [], // empty baseline — if either write were flagged the gate would fail
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 0, out);
+  assert.doesNotMatch(out, /CHILD_FLAG/);
+});
+
+test("does NOT flag a write to a parameter typed NodeJS.ProcessEnv (local, not global)", () => {
+  // A helper that receives an env map and mutates it is operating on the caller's
+  // object, not necessarily the global — the parameter does not resolve to the
+  // global process.env, so it must NOT be flagged.
+  const { root, baseline } = fixture(
+    {
+      "server/lib/a.ts":
+        "export function withFlag(e: NodeJS.ProcessEnv) {\n" +
+        "  e.PARAM_FLAG = 'x';\n" +
+        "  return e;\n" +
+        "}\n",
+    },
+    [],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 0, out);
+  assert.doesNotMatch(out, /PARAM_FLAG/);
 });
 
 test("EXCLUDES writes under a scripts/ segment and in *.test.ts (tests/scripts carve-out)", () => {
