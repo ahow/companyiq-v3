@@ -1,36 +1,79 @@
-# gitleaks configuration for CompanyIQ v3 CI (P0.1 / P0.2).
+# gitleaks configuration for CompanyIQ v3 CI (P0.1 / P0.2 / ItemC).
 #
 # Goal: catch real secrets committed into SOURCE code, while not drowning the gate
 # on day one in the large standing backlog of false positives — document-provenance
-# URLs (…?token=… / …?key=… / long /docsz/… image paths) that live in data CSVs,
-# captured integration/evidence logs, and a couple of test fixtures. Those are public
-# document-access URLs the pipeline fetched, not credentials.
+# URLs (...?token=... / ...?key=... / long /docsz/... image paths) that live in the
+# two EXPORTED PORTFOLIO DATA CSVs, and a handful of env-var-NAME string literals.
+# Those are public document-access URLs the pipeline fetched, and variable names —
+# not credentials.
 #
-# The allowlist is PATH-scoped to non-source artifacts plus a narrow regex for
-# URL-embedded query tokens. Source files under server/, shared/, client/, scripts/
-# are still fully scanned, so a real baked-in key (e.g. the ones removed from
-# ai-providers.ts) is still caught.
+# ItemC NARROWING (reviewer point): the old config applied the URL-token regex
+# exception to EVERY line in EVERY file (a global regex allowlist) and the CSV path
+# exception matched ANY *.csv. That is exactly how a real Google key (...?key=REALKEY)
+# could be silently hidden anywhere. Every exception below is now PATH-SCOPED with
+# an AND condition to the specific files it was written for: a finding is suppressed
+# only when BOTH the path AND the content regex match, so a real key in any other
+# file (source, other CSVs, fixtures) is still caught.
+#
+# Requires a gitleaks that honours multiple top-level [[allowlists]] with per-list
+# `condition`/`paths`/`regexes` (>= 8.22). ci/gitleaks-scan.sh pins the version, so
+# the behaviour here is reproduced exactly in CI.
 
 title = "companyiq-v3 gitleaks"
 
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Non-source artifacts and document-provenance URL tokens (not credentials)"
-
+# ─── Allowlist 1: non-source build/evidence artifacts (path-scoped) ──────────
+# Compiled output and captured evidence logs are not source; fully suppressed by
+# path. These are regenerated/captured artifacts, never hand-authored secrets.
+[[allowlists]]
+description = "Non-source artifacts: build output and captured integration/evidence logs"
 paths = [
   '''(^|/)node_modules/''',
   '''(^|/)dist/''',                              # compiled build output (gitignored, regenerated)
   '''(^|/)deliverables/release-evidence/''',     # captured integration/evidence logs (document URLs)
-  '''.*\.csv$''',                                # exported data tables (document-provenance URLs)
 ]
 
-# Document-provenance URL tokens embedded in query strings or Google docs image
-# paths — these are public document access URLs, not secrets. Matched against the
-# surrounding line so the whole finding is suppressed.
+# ─── Allowlist 2: document-provenance URL tokens — DATA-FILE SCOPED ──────────
+# The narrow exception for the exported portfolio CSVs and the one doc-URL test
+# fixture ONLY. condition="AND" => a finding is ignored only when the PATH matches
+# one of these files AND the line matches a document-provenance URL-token pattern.
+# It therefore CANNOT hide a real key in any other file (all source files, other
+# CSVs and fixtures are still fully scanned, including Google-style ...?key=REALKEY).
+[[allowlists]]
+description = "Document-provenance URL tokens in the exported portfolio data files + one doc-URL test fixture"
+condition = "AND"
+paths = [
+  '''(^|/)CompanyIQ_AI_Governance_full_portfolio\.csv$''',
+  '''(^|/)CompanyIQ_AI_Governance_full_portfolio_dedup\.csv$''',
+  '''(^|/)server/lib/model-cost\.test\.ts$''',
+]
 regexes = [
   '''[?&](token|key|dockey|f|t)=[A-Za-z0-9_\-]+''',
   '''googleusercontent\.com/docsz/[A-Za-z0-9_\-]+''',
+  # Pre-signed S3 document-download URLs (AWSAccessKeyId=... in the query string).
+  # These are time-limited document-access URLs captured in the data export, not
+  # infrastructure credentials. Scoped (AND) to these two CSVs only, so a real
+  # AWS key in any source file is still caught by the default aws-access-token rule.
+  '''[?&]AWSAccessKeyId=[A-Za-z0-9/+=]+''',
+]
+regexTarget = "line"
+
+# ─── Allowlist 3: env-var NAME string literals — SCRIPT-FILE SCOPED ──────────
+# Two provider-probe scripts iterate over arrays of env-var NAMES
+# (e.g. ["ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY2", ...]). The generic-api-key
+# rule flags the literal name. condition="AND" scopes this to those two files AND
+# to lines that are ALL-CAPS env-var identifiers in quotes — never a real secret
+# value (real keys are mixed-case/base64, not SCREAMING_SNAKE names).
+[[allowlists]]
+description = "Env-var NAME string literals in provider-probe scripts (variable names, not values)"
+condition = "AND"
+paths = [
+  '''(^|/)server/scripts/probe_providers\.ts$''',
+  '''(^|/)server/scripts/thirdvote_run\.ts$''',
+]
+regexes = [
+  '''"[A-Z][A-Z0-9_]*(API_KEY|_KEY)[0-9]*"''',
 ]
 regexTarget = "line"

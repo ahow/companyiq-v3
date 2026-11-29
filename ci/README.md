@@ -14,8 +14,7 @@ the Drizzle schema, then runs — each step mirrors a command validated locally:
 | tsc baseline gate | `ci/check-tsc-baseline.sh` | **LIST/signature gate.** Fails only if a `tsc --noEmit` diagnostic **signature** appears that is not in `ci/tsc-baseline-errors.txt` (captured from a clean `npm ci` install). Subset = PASS (removals = improvement); a new signature = FAIL and is named. Catches error-swaps a count gate would miss. |
 | Test suite | `ci/run-tests.sh` | `node --import tsx --test` over all `*.test.ts` **except** those in `ci/quarantine.txt`. |
 | Hardcoded-key guard | `ci/check-no-hardcoded-keys.py` | Fails if key-shaped literals appear in `server/lib/ai-providers.ts`. |
-| Secret scan (tree) | `gitleaks detect --no-git` | Scans the working tree using `.gitleaks.toml`. **Blocking.** |
-| Secret scan (history) | `gitleaks detect` | Scans branch commit history. **Non-blocking** (`continue-on-error`) — pre-existing history findings are a manual purge decision (see `p0.2-provider-usage.md`). |
+| Secret scan | `ci/gitleaks-scan.sh` | Pins the gitleaks version and runs 3 passes against `.gitleaks.toml`: **(1) working tree — blocking**, **(2) commit range `origin/main..HEAD` — blocking** (a secret introduced by this branch's commits fails the build even if later removed from the tree), **(3) full history — non-blocking** (pre-existing backlog, a manual purge decision — see `p0.2-provider-usage.md`). |
 
 **No paid provider calls:** the workflow sets `AI_PROVIDER_MODE=mock`,
 `MOCK_PROVIDERS=1`, `LLM_MOCK=1`. `server/lib/ai-providers.ts` replaces all real
@@ -30,6 +29,8 @@ providers with a network-free `MockProvider` when any of those is set.
 - `check-tsc-baseline.sh` — the LIST/signature gate. Re-baseline with `bash ci/check-tsc-baseline.sh --write-baseline` after a clean `npm ci` when a legitimate tooling/version drift changes the backlog.
 - `run-tests.sh` — the non-quarantined test runner.
 - `check-no-hardcoded-keys.py` — the ai-providers.ts key-literal guard.
+- `gitleaks-scan.sh` — the 3-pass secret scan (pins gitleaks; working-tree + commit-range blocking, full-history non-blocking).
+- `itemc-gitleaks-ci-wiring.patch` — **apply-by-hand patch** that rewires `.github/workflows/ci.yml` to call `ci/gitleaks-scan.sh` instead of the two inline `gitleaks detect` steps. Kept as a committed `.patch` because the GitHub App token lacks `workflows` permission, so workflow files cannot be pushed from here. Apply with `git apply ci/itemc-gitleaks-ci-wiring.patch` and commit `.github/workflows/ci.yml` with a token that has the `workflows` scope.
 - `p0.2-provider-usage.md` — Mistral/MiniMax usage finding + key-removal notes.
 - `triage-results.tsv` / `triage.sh` — the one-time triage evidence + script.
   (The raw `triage.log` is produced locally but gitignored via `*.log`.)
@@ -46,7 +47,7 @@ npx drizzle-kit push --force
 bash ci/check-tsc-baseline.sh
 bash ci/run-tests.sh
 python3 ci/check-no-hardcoded-keys.py
-gitleaks detect --no-git --source . --config .gitleaks.toml --redact
+bash ci/gitleaks-scan.sh          # pins gitleaks; working-tree + origin/main..HEAD blocking, full history non-blocking
 ```
 
 ## Branch protection on `main`
