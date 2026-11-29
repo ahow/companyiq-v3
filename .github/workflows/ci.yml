@@ -86,14 +86,17 @@ jobs:
         # `tesseract` and the poppler tools (`pdftotext`/`pdftoppm`/`pdfinfo`).
         # Without these the EX tests SKIP GRACEFULLY (never fail); installing
         # them here makes those tests genuinely RUN in CI. ImageMagick provides
-        # `convert` for the scanned-page fixtures.
+        # `convert` for the scanned-page fixtures; fonts-dejavu-core supplies the
+        # DejaVu-Sans font those fixtures request (a bare ImageMagick ships none,
+        # so EX02/EX07 would otherwise fail with "unable to read font").
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             weasyprint \
             tesseract-ocr \
             poppler-utils \
-            imagemagick
+            imagemagick \
+            fonts-dejavu-core
 
       - name: Push DB schema to the Postgres service
         run: npx drizzle-kit push --force
