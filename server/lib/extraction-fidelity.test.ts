@@ -70,6 +70,22 @@ const needsWeasyprint: { skip: boolean | string } = {
     ? "weasyprint not installed — extraction-fidelity fixtures skipped"
     : false,
 };
+// Same graceful-skip pattern for the `pdftotext` (poppler-utils) binary: the
+// pathological-small EX04 case asserts recovery VIA the pdftotext fallback engine,
+// so it cannot pass where the binary is absent (CI). Skip it there with a clear
+// reason rather than hard-failing with `spawn pdftotext ENOENT`. Locally — where
+// poppler-utils is installed — it runs with its full assertions intact.
+const PDFTOTEXT_MISSING = !binAvailable("pdftotext");
+const needsPdftotext: { skip: boolean | string } = {
+  skip: PDFTOTEXT_MISSING
+    ? "pdftotext (poppler-utils) not installed — pdftotext-fallback fixtures skipped"
+    : false,
+};
+if (PDFTOTEXT_MISSING) {
+  console.log(
+    "[extraction-fidelity] pdftotext not installed — pdftotext-fallback EX tests will be skipped",
+  );
+}
 if (WEASYPRINT_MISSING) {
   console.log(
     "[extraction-fidelity] weasyprint not installed — weasyprint-dependent EX tests will be skipped",
@@ -176,7 +192,7 @@ test("EX03 — table units/headers preserved; horizon row→column relationship 
 // ─────────────────────────────────────────────────────────────────────────────
 // EX04 (MANDATORY) — benign-large AND pathological-small PDFs bounded w/o source loss.
 // ─────────────────────────────────────────────────────────────────────────────
-test("EX04 — pathological-small PDF (pdf-parse-rejected xref) recovered without source loss", async () => {
+test("EX04 — pathological-small PDF (pdf-parse-rejected xref) recovered without source loss", needsPdftotext, async () => {
   // markerPdf builds a minimal hand-rolled xref that pdf-parse's bundled pdfjs
   // REJECTS ("bad XRef entry") — the small-PDF runtime gap. The orchestrator must
   // fall through to pdftotext and recover the content, NOT report a false empty.
