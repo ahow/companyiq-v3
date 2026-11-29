@@ -1,0 +1,14 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 3725d04..95b56ab 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -116,6 +116,9 @@ jobs:
+       - name: ScoringProfile read ratchet (fails only if reads rise above baseline)
+         run: python3 ci/count-profile-reads.py
+ 
++      - name: process.env write gate (fails only on NEW env writes in production code)
++        run: python3 ci/check-env-writes.py
++
+       - name: Run non-quarantined test suite
+         run: bash ci/run-tests.sh
+ 

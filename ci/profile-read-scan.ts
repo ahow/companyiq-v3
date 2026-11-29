@@ -44,6 +44,9 @@
 import ts from "typescript";
 import path from "path";
 import fs from "fs";
+// Shared TS-compiler-API primitives, also used by ci/env-write-scan.ts so the
+// read ratchet and the write gate agree on what a write/read/key is.
+import { isWrite, resolveKey, isProcessEnvType } from "./ts-env-ast.js";
 
 const SCRIPT_DIR = path.dirname(new URL(import.meta.url).pathname);
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
@@ -93,35 +96,8 @@ function scanFiles(root: string): string[] {
   return out.sort();
 }
 
-/** Is this access node a WRITE (assignment target / delete operand), not a read? */
-function isWrite(node: ts.PropertyAccessExpression | ts.ElementAccessExpression): boolean {
-  const p = node.parent;
-  if (
-    p &&
-    ts.isBinaryExpression(p) &&
-    p.left === node &&
-    p.operatorToken.kind === ts.SyntaxKind.EqualsToken
-  ) {
-    return true;
-  }
-  if (p && ts.isDeleteExpression(p)) return true;
-  return false;
-}
-
-function resolveKey(
-  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
-  checker: ts.TypeChecker,
-): string {
-  if (ts.isPropertyAccessExpression(node)) return node.name.text;
-  const arg = node.argumentExpression;
-  if (arg && ts.isStringLiteralLike(arg)) return arg.text;
-  if (arg) {
-    // Try to resolve a constant key (e.g. const X = "FOO"; process.env[X]).
-    const t = checker.getTypeAtLocation(arg);
-    if (t.isStringLiteral && t.isStringLiteral()) return t.value;
-  }
-  return "<dynamic>";
-}
+// isWrite / resolveKey / isProcessEnvType are imported from ./ts-env-ast.js so the
+// read ratchet and the env-write gate share one implementation.
 
 function main() {
   const { root } = parseArgs(process.argv.slice(2));
@@ -152,17 +128,9 @@ function main() {
     const rel = path.relative(root, abs);
     const visit = (n: ts.Node) => {
       if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
-        if (!isWrite(n)) {
-          let typeStr = "";
-          try {
-            typeStr = checker.typeToString(checker.getTypeAtLocation(n.expression));
-          } catch {
-            typeStr = "";
-          }
-          if (typeStr === "ProcessEnv" || typeStr === "NodeJS.ProcessEnv") {
-            const key = resolveKey(n, checker);
-            sigs.add(`${rel}\tprocess.env.${key}`);
-          }
+        if (!isWrite(n) && isProcessEnvType(checker, n.expression)) {
+          const key = resolveKey(n, checker);
+          sigs.add(`${rel}\tprocess.env.${key}`);
         }
       }
       ts.forEachChild(n, visit);
