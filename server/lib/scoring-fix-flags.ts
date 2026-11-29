@@ -136,10 +136,6 @@ export function rc2CoverageSuspectMinSourcedRatio(): number {
 export function rc7CorpusReuseAcrossRunsEnabled(): boolean {
   return envOnDefaultTrue("CORPUS_REUSE_ACROSS_RUNS");
 }
-/** Default OFF: run the assessment 3× and score Yes only at ≥2/3 agreement. */
-export function rc7CrossRunMajorityEnabled(): boolean {
-  return envOnDefaultFalse("SCORING_CROSS_RUN_MAJORITY");
-}
 
 /**
  * RC7 Layer 1 — decide whether a re-run should REUSE the frozen corpus (skip
@@ -1794,7 +1790,6 @@ const BOOLEAN_FLAG_DEFAULTS: Record<string, boolean> = {
   DISCOVERY_DEEP_SECOND_PASS: false,
   COMPLETENESS_MANDATORY_RESEARCH: false,
   ADMISSION_GATE_PROTOTYPE: false,
-  SCORING_CROSS_RUN_MAJORITY: false,
   EVIDENCE_REPAIR_REGRADE: false,
   SCORING_BASE_RATE_PRIOR_ALLOW: false,
   ATTRIBUTION_TRUSTED_SOURCE_RESOLVE: false,
