@@ -77,7 +77,12 @@ def list_source_files():
             if f.endswith(".test.ts") or "__fixtures__" in f:
                 continue
             files.append(f)
-    return files
+    # Sort for cross-machine determinism: glob() returns filesystem order, which
+    # differs between a dev box and the CI runner. Many env vars are read in more
+    # than one file, and extract_tail() picks the FIRST site it sees — so without a
+    # stable scan order the chosen `source` file varies, breaking the CI freshness
+    # diff. Sorting by path makes the registry byte-identical everywhere.
+    return sorted(files)
 
 
 def scan_env_reads(files):
