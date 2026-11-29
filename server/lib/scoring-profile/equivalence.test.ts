@@ -33,6 +33,9 @@ import { SETTINGS_REGISTRY, type SettingSpec } from "./registry.js";
 import { resolveProfile } from "./profile.js";
 import { resolveAnalysisSettings } from "../analyzer.js";
 import * as sff from "../scoring-fix-flags.js";
+// refTail / refSff are the INDEPENDENT env-contract references, shared with the
+// live gate (ci/live-equivalence.mts) so both resolve against identical references.
+import { refTail, refSff } from "./equivalence-refs.js";
 
 // ── Fixture matrix ──────────────────────────────────────────────────────────
 // Each scenario is a full (env, wsSettings) pair. Together they exercise every
@@ -112,53 +115,6 @@ const SCENARIOS: Scenario[] = [
     wsSettings: { cascade_v2: "true", retrieval_v2: "true", auto_reretrieval: "true", verdict_cache_enabled: "true" },
   },
 ];
-
-// ── Independent reference resolver for the long tail ─────────────────────────
-// Re-implements the documented env contract WITHOUT reference to the loader's
-// switch, so agreement is evidence of correctness, not a tautology.
-function refTail(spec: SettingSpec, env: Record<string, string | undefined>): unknown {
-  const raw = spec.env ? env[spec.env] : undefined;
-  const d = spec.default;
-  const present = raw !== undefined && raw !== "";
-  switch (spec.type) {
-    case "int":
-      return parseInt(present ? (raw as string) : String(d), 10);
-    case "float":
-      return parseFloat(present ? (raw as string) : String(d));
-    case "str":
-      return raw ? raw : (d as string);
-    case "str-raw":
-      return raw;
-    case "bool-eq":
-      return raw === (d as string);
-    case "bool-ne":
-      return raw !== (d as string);
-    default:
-      throw new Error(`refTail: unexpected tail type ${spec.type} for ${spec.id}`);
-  }
-}
-
-// ── Independent reference for the sff helper contract ────────────────────────
-function refSff(spec: SettingSpec, env: Record<string, string | undefined>): unknown {
-  const raw = spec.env ? env[spec.env] : undefined;
-  const d = spec.default;
-  switch (spec.type) {
-    case "sff-bool-on":
-      return (raw || "true").toLowerCase() !== "false";
-    case "sff-bool-off": {
-      const v = (raw || "").toLowerCase();
-      return v === "1" || v === "true" || v === "on" || v === "yes";
-    }
-    case "sff-int":
-    case "sff-float": {
-      if (raw == null || raw.trim() === "") return d;
-      const n = Number(raw);
-      return Number.isFinite(n) ? n : d;
-    }
-    default:
-      throw new Error(`refSff: unexpected sff type ${spec.type} for ${spec.id}`);
-  }
-}
 
 const bySpecId = (k: string) => SETTINGS_REGISTRY.find((s) => s.id === k)!;
 

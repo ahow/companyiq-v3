@@ -39,6 +39,9 @@ providers with a network-free `MockProvider` when any of those is set.
 - `profile-ci-wiring.patch` — **apply-by-hand patch** (on the `p1.3-scoring-profile` branch) that adds the ScoringProfile registry-freshness and read-ratchet gate steps to the workflow. Same `workflows`-permission caveat; apply with `git apply ci/profile-ci-wiring.patch`.
 
 > **All three `*-ci-wiring.patch` files must be applied from an account/token that holds the `workflows` permission.** The GitHub App token available in this environment (via `git credential fill`) cannot push changes to any `.github/workflows/*.yml` file, so these workflow edits are delivered as committed patches rather than pushed directly. Apply them with `git apply ci/<name>.patch`, then commit `.github/workflows/ci.yml` using a token/account with the `workflows` scope.
+- `live-equivalence.mts` — **committed, reusable, read-only LIVE equivalence tool** (p1.3). Recreates the throwaway `_live_equiv_real.mts` that produced `p1.3-live-equivalence-result.md`. Fetches each target Railway service's REAL production env (read-only `variables(...)` GraphQL) and the REAL `workspace_settings` rows (a single `SELECT`), and compares the `v3-current` ScoringProfile field-by-field — on VALUE and TYPE — against the SAME references used by `equivalence.test.ts` (shared via `server/lib/scoring-profile/equivalence-refs.ts`). Exits non-zero on any mismatch, so it can gate a pre-switch check. **All secrets come from the ENVIRONMENT — nothing is hardcoded; it prints only counts, tier breakdowns, mismatch NAMES and a JSON summary — never any env/secret/workspace value.** See "Live ScoringProfile equivalence" below.
+- `equivalence-refs.ts` (`server/lib/scoring-profile/`) — the shared `refTail`/`refSff` independent env-contract references, imported by BOTH the offline `equivalence.test.ts` and the online `live-equivalence.mts`, so the two gates resolve against an identical reference and cannot silently drift.
+- `p1.3-live-equivalence-result.md` — the latest live-equivalence run (PASS; 1264 checks, 0 mismatches across the `worker` and `app` services) + the item-3 service-coverage conclusion.
 - `p0.2-provider-usage.md` — Mistral/MiniMax usage finding + key-removal notes.
 - `triage-results.tsv` / `triage.sh` — the one-time triage evidence + script.
   (The raw `triage.log` is produced locally but gitignored via `*.log`.)
@@ -57,6 +60,45 @@ bash ci/run-tests.sh
 python3 ci/check-no-hardcoded-keys.py
 bash ci/gitleaks-scan.sh          # pins gitleaks; working-tree + origin/main..HEAD blocking, full history non-blocking
 ```
+
+## Live ScoringProfile equivalence (`ci/live-equivalence.mts`)
+
+A committed, reusable, **read-only** tool that proves the `v3-current` ScoringProfile
+still reproduces today's production resolution — field-by-field, on **value and
+type** — against the **real production env of every service that loads the scoring
+code** and the **real `workspace_settings` rows**. Run it BEFORE switching the live
+profile; it exits non-zero on any mismatch so it can gate a pre-switch check.
+The latest run is recorded in `p1.3-live-equivalence-result.md`.
+
+**It reads EVERY secret from the environment — nothing is hardcoded** — and prints
+only counts, tier breakdowns, mismatch NAMES and a JSON summary (never an env var
+value, a secret, or a workspace_settings value).
+
+Required environment variables:
+
+| Var | Meaning |
+|-----|---------|
+| `DATABASE_URL` | read-only Postgres connection string (one `SELECT` is issued; never any write/DDL). |
+| `RAILWAY_TOKEN` | Railway API token (project/env-scoped is fine). |
+| `RAILWAY_PROJECT_ID` | Railway project id. |
+| `RAILWAY_ENV_ID` | Railway environment id (e.g. production). |
+| `RAILWAY_SERVICE_IDS` | comma-separated service id(s) to check — supply EVERY service that loads `analyzer`/`pipeline`/`ai-providers` (see the result doc's "Service coverage": today `worker` AND `app`). Optional `id=label` syntax labels each service in the output, e.g. `"<worker-id>=worker,<app-id>=app"`. |
+| `RAILWAY_API_URL` | optional; defaults to `https://backboard.railway.com/graphql/v2`. |
+
+One-line invocation (do **not** set the mock-provider flags — the tool makes zero
+provider calls, and mock flags alongside the Railway markers would trip the
+production mock-mode guard):
+
+```bash
+DATABASE_URL=... RAILWAY_TOKEN=... RAILWAY_PROJECT_ID=... RAILWAY_ENV_ID=... \
+RAILWAY_SERVICE_IDS="<worker-id>=worker,<app-id>=app" \
+node --import tsx ci/live-equivalence.mts
+```
+
+It is a **loader ↔ registry+env** consistency proof (complementary to, not a
+substitute for, the characterisation tests — see "Characterisation tests" below).
+It is **not** wired into `.github/workflows/ci.yml` (it needs live prod
+credentials); run it manually before a profile switch.
 
 ## Branch protection on `main`
 
