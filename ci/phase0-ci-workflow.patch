@@ -1,0 +1,60 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 964f0c8..8e07d49 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -80,6 +80,21 @@ jobs:
+       - name: Install dependencies
+         run: npm ci
+ 
++      - name: Install extraction system deps (weasyprint + OCR/PDF tools)
++        # extraction-fidelity.test.ts (EX01-EX07) builds real fixture PDFs by
++        # shelling out to `weasyprint`, and exercises OCR/PDF extraction via
++        # `tesseract` and the poppler tools (`pdftotext`/`pdftoppm`/`pdfinfo`).
++        # Without these the EX tests SKIP GRACEFULLY (never fail); installing
++        # them here makes those tests genuinely RUN in CI. ImageMagick provides
++        # `convert` for the scanned-page fixtures.
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y --no-install-recommends \
++            weasyprint \
++            tesseract-ocr \
++            poppler-utils \
++            imagemagick
++
+       - name: Push DB schema to the Postgres service
+         run: npx drizzle-kit push --force
+ 
+@@ -92,22 +107,14 @@ jobs:
+       - name: Guard against hardcoded API keys in ai-providers.ts
+         run: python3 ci/check-no-hardcoded-keys.py
+ 
+-      - name: gitleaks secret scan (working tree)
+-        run: |
+-          gitleaks detect \
+-            --no-git \
+-            --source . \
+-            --config .gitleaks.toml \
+-            --redact \
+-            --verbose
+-
+-      - name: gitleaks secret scan (commit history of this branch)
+-        # Scans commits introduced by the PR. Does not fail the build on
+-        # pre-existing history findings — see ci/README.md / p0.2-provider-usage.md
+-        # for the history-purge decision which is a manual user step.
+-        continue-on-error: true
+-        run: |
+-          gitleaks detect \
+-            --config .gitleaks.toml \
+-            --redact \
+-            --verbose
++      - name: gitleaks secret scan (ItemC - pinned version + blocking commit-range)
++        # Delegates to ci/gitleaks-scan.sh, which pins the gitleaks version (so the
++        # scoped [[allowlists]] in .gitleaks.toml behave identically here and locally)
++        # and runs THREE passes:
++        #   1. working tree              (blocking)
++        #   2. commit range origin/main..HEAD (blocking) - secrets introduced by this
++        #      branch's commits fail the build, even if later removed from the tree.
++        #   3. full history              (non-blocking) - pre-existing backlog, a manual
++        #      purge decision (see ci/p0.2-provider-usage.md). The script does not fail
++        #      the build on pass 3.
++        run: bash ci/gitleaks-scan.sh

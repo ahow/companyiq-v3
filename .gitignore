@@ -15,4 +15,3 @@ prov_diff*.json
 
 # Recurring-defect ledger (runtime, append-only)
 server/data/*.jsonl
-.ci-bin/

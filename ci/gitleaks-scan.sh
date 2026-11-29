@@ -26,9 +26,20 @@ GITLEAKS_VERSION="${GITLEAKS_VERSION:-8.28.0}"
 BASE_REF="${BASE_REF:-origin/main}"
 CONFIG=".gitleaks.toml"
 
+# ─── Expected SHA-256 of the pinned release tarballs ─────────────────────────
+# Pinned alongside GITLEAKS_VERSION above. A tampered/corrupted download is
+# rejected before extraction. When bumping GITLEAKS_VERSION, update both hashes
+# from the release's gitleaks_<ver>_checksums.txt.
+declare -A GITLEAKS_SHA256=(
+  [x64]="a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb"
+  [arm64]="eff65261156100e5d94a6b3dec313d532fddfe19ae1590bf7a2b4f2699128356"
+)
+
 # ─── Ensure the pinned gitleaks is available ─────────────────────────────────
 # If the installed gitleaks is missing or a different version, fetch the pinned
-# release into a local ./.ci-bin so the config's allowlist semantics are exact.
+# release into the runner's temporary directory (outside the repo working tree,
+# so the working-tree scan never reads it) so the config's allowlist semantics
+# are exact.
 need_install=1
 if command -v gitleaks >/dev/null 2>&1; then
   have="$(gitleaks version 2>/dev/null | tr -d 'v[:space:]')"
@@ -38,18 +49,25 @@ fi
 GITLEAKS_BIN="gitleaks"
 if [ "$need_install" -eq 1 ]; then
   echo "[gitleaks-scan] installing pinned gitleaks v${GITLEAKS_VERSION}"
-  mkdir -p .ci-bin
+  bindir="${RUNNER_TEMP:-$(mktemp -d)}/gitleaks-${GITLEAKS_VERSION}"
+  mkdir -p "$bindir"
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64) gl_arch="x64" ;;
     aarch64|arm64) gl_arch="arm64" ;;
     *) echo "[gitleaks-scan] unsupported arch: $arch" >&2; exit 2 ;;
   esac
+  expected_sha="${GITLEAKS_SHA256[$gl_arch]:-}"
+  if [ -z "$expected_sha" ]; then
+    echo "[gitleaks-scan] no pinned SHA-256 for arch ${gl_arch}" >&2; exit 2
+  fi
   url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${gl_arch}.tar.gz"
-  curl -sSL "$url" -o .ci-bin/gitleaks.tar.gz
-  tar xzf .ci-bin/gitleaks.tar.gz -C .ci-bin gitleaks
-  rm -f .ci-bin/gitleaks.tar.gz
-  GITLEAKS_BIN="$(pwd)/.ci-bin/gitleaks"
+  curl -sSL "$url" -o "$bindir/gitleaks.tar.gz"
+  echo "${expected_sha}  ${bindir}/gitleaks.tar.gz" | sha256sum -c - \
+    || { echo "[gitleaks-scan] FAIL: checksum mismatch for gitleaks tarball." >&2; exit 2; }
+  tar xzf "$bindir/gitleaks.tar.gz" -C "$bindir" gitleaks
+  rm -f "$bindir/gitleaks.tar.gz"
+  GITLEAKS_BIN="$bindir/gitleaks"
 fi
 
 echo "[gitleaks-scan] using $("$GITLEAKS_BIN" version) with $CONFIG"
