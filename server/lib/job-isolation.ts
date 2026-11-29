@@ -96,6 +96,26 @@ function applyChildNice(pid: number, nice: number): void {
   try { os.setPriority(pid, nice); } catch { /* not permitted */ }
 }
 
+/**
+ * Sanitise pipeline opts before they cross the IPC boundary to an isolated child.
+ *
+ * Children are forked with serialization:"advanced" (v8 structured clone), which
+ * THROWS synchronously on any function-valued field. opts legitimately carries
+ * live callbacks (cancelCheck, abortCheck, …) that mean nothing in the child and
+ * are reconstructed there from forwarded flags. Historically the init send hand-
+ * stripped only `cancelCheck`; when `abortCheck` was later added to opts the init
+ * message began throwing "could not be cloned", the throw was swallowed by the
+ * send wrapper, the child never received init, and every isolated job timed out
+ * at startup (the Fix-4 production incident). Stripping EVERY function field (not
+ * an allowlist) removes the whole class of bug and defends against future
+ * callbacks being added to opts.
+ */
+export function stripFns<T extends object>(o: T): T {
+  const out: any = {};
+  for (const k of Object.keys(o)) if (typeof (o as any)[k] !== "function") out[k] = (o as any)[k];
+  return out as T;
+}
+
 /** Per-child DB budget: floor((PG_POOL_MAX − R) / WORKER_CONCURRENCY) (DESIGN §4). */
 export function childPgBudget(env: NodeJS.ProcessEnv = process.env): number {
   const total = parseInt(env.PG_POOL_MAX || "20", 10);
@@ -388,7 +408,18 @@ export async function runPipelineIsolated(opts: PipelineOptions): Promise<Pipeli
     let killReason: KillReason | null = null;
     let reported: IsolatedOutcome | null = null;
     const timers: Array<ReturnType<typeof setTimeout>> = [];
-    const send = (m: unknown) => { try { if (child.connected) child.send(m as any); } catch { /* closing */ } };
+    const send = (m: unknown) => {
+      if (!child.connected) return; // child legitimately closing/exited — nothing to log
+      try { child.send(m as any); }
+      catch (err: any) {
+        // connected was true but send still failed — this is the Fix-4 class of
+        // bug (e.g. a non-cloneable field reaching serialization:"advanced"). It
+        // must be LOUD, never swallowed, or the child silently never gets the
+        // message (init) and wedges until a deadline kills it. Do not re-throw:
+        // a child closing between the connected check and send must not crash us.
+        console.error(`[WORKER-ISOLATION] child.send failed (connected=true) for msg t=${(m as any)?.t}: ${err?.message || err}`);
+      }
+    };
     const killNow = () => signalGroups(groups, "SIGKILL");
 
     // Cooperative stop (cancel / revoke): child gets graceMs to return, then
@@ -437,8 +468,14 @@ export async function runPipelineIsolated(opts: PipelineOptions): Promise<Pipeli
       killNow();
     }, startupMs));
     let cancelSent = false;
+    let abortSent = false;
     const cancelPoll = setInterval(() => {
       if (!cancelSent && opts.cancelCheck?.()) { cancelSent = true; send({ t: "cancel" }); armKill("cancel"); }
+      // Abort-flush (DISTINCT from cancel): forward the per-job abort to the child
+      // exactly as cancel is forwarded, but do NOT arm a kill — abort must let the
+      // in-child pipeline finish flushing partial scores (analysisStatus 'partial')
+      // rather than being SIGKILLed. The child reconstructs abortCheck from this.
+      if (!abortSent && opts.abortCheck?.()) { abortSent = true; send({ t: "abort" }); }
     }, 500);
 
     const releaseGrant = (g: Grant) => { if (g.kind === "llm") llmSlotBroker.release(); else processorSlotBroker[g.kind].release(); };
@@ -496,8 +533,11 @@ export async function runPipelineIsolated(opts: PipelineOptions): Promise<Pipeli
       if (!m || typeof m !== "object") return;
       switch (m.t) {
         case "ready":
-          send({ t: "init", opts: { ...opts, cancelCheck: undefined }, lifecycle: lc ? { jobId: lc.jobId, batchId: lc.batchId, attemptNumber: lc.attemptNumber, deadlineAt: lc.deadlineAt, attemptToken: lc.attemptToken ?? null, revokedReason: lc.revoked ? lc.revokedReason : null } : null,
-            attemptId: ctx?.attemptId ?? opts.attemptId ?? null, companyId: ctx?.companyId ?? (opts.company as any)?.id ?? null, frameworkId: ctx?.frameworkId ?? (opts.framework as any)?.id ?? null, cancelled: cancelSent });
+          // stripFns removes EVERY function field (cancelCheck, abortCheck, …) so
+          // the structured-clone send cannot throw; the child reconstructs these
+          // callbacks from forwarded flags (cancelled/aborted + {t:cancel|abort}).
+          send({ t: "init", opts: stripFns(opts), lifecycle: lc ? { jobId: lc.jobId, batchId: lc.batchId, attemptNumber: lc.attemptNumber, deadlineAt: lc.deadlineAt, attemptToken: lc.attemptToken ?? null, revokedReason: lc.revoked ? lc.revokedReason : null } : null,
+            attemptId: ctx?.attemptId ?? opts.attemptId ?? null, companyId: ctx?.companyId ?? (opts.company as any)?.id ?? null, frameworkId: ctx?.frameworkId ?? (opts.framework as any)?.id ?? null, cancelled: cancelSent, aborted: abortSent });
           break;
         case "acquire": {
           const kind = m.kind as PermitKind;
@@ -682,6 +722,7 @@ interface JobSession {
   timers: Array<ReturnType<typeof setTimeout>>;
   cancelPoll: ReturnType<typeof setInterval> | null;
   cancelSent: boolean;
+  abortSent: boolean;
   onRevoke: (() => void) | null;
   graceMs: number;
   exitGraceMs: number;
@@ -699,7 +740,15 @@ let poolColdStartFailures = 0;    // consecutive never-warmed deaths (circuit br
 let poolEpoch = 0;                // bumped by shutdownPool; deferred spawns from an older epoch abort
 
 function pcSend(pc: PooledChild, m: unknown): void {
-  try { if (pc.child.connected) pc.child.send(m as any); } catch { /* closing */ }
+  if (!pc.child.connected) return; // child legitimately closing/exited — nothing to log
+  try { pc.child.send(m as any); }
+  catch (err: any) {
+    // connected was true but send failed — Fix-4 class of bug (non-cloneable field
+    // reaching serialization:"advanced"). Must be loud, never swallowed, or the
+    // pooled child never gets the message (init) and wedges until the watchdog
+    // kills it. Do not re-throw: a child closing mid-send must not crash the parent.
+    console.error(`[WORKER-ISOLATION] pcSend failed (connected=true) for msg t=${(m as any)?.t}: ${err?.message || err}`);
+  }
 }
 function removeFromPool(pc: PooledChild): void {
   const i = pool.indexOf(pc);
@@ -881,7 +930,7 @@ function dispatchJob(pc: PooledChild, w: JobWaiter): void {
     opts, ctx, lc, resolve: w.resolve, reject: w.reject,
     grants: new Map(), outstandingLeases: new Map(),
     killReason: null, reported: null, settled: false, lastStage: "pipeline",
-    pipelineStart: Date.now(), timers: [], cancelPoll: null, cancelSent: false, onRevoke: null,
+    pipelineStart: Date.now(), timers: [], cancelPoll: null, cancelSent: false, abortSent: false, onRevoke: null,
     graceMs, exitGraceMs, reapWindowMs, pipelineMs,
   };
   pc.session = session;
@@ -893,13 +942,20 @@ function dispatchJob(pc: PooledChild, w: JobWaiter): void {
   if (lc) { if (lc.abort.signal.aborted) onRevoke(); else lc.abort.signal.addEventListener("abort", onRevoke, { once: true }); }
   session.cancelPoll = setInterval(() => {
     if (!session.cancelSent && opts.cancelCheck?.()) { session.cancelSent = true; pcSend(pc, { t: "cancel" }); armKillPool(pc, session, "cancel"); }
+    // Abort-flush (DISTINCT from cancel): forward the per-job abort to the child as
+    // cancel is forwarded, but do NOT arm a kill — abort must let the in-child
+    // pipeline flush partial scores (analysisStatus 'partial'). Child rebuilds abortCheck.
+    if (!session.abortSent && opts.abortCheck?.()) { session.abortSent = true; pcSend(pc, { t: "abort" }); }
   }, 500);
-  pcSend(pc, { t: "init", opts: { ...opts, cancelCheck: undefined },
+  // stripFns removes EVERY function field (cancelCheck, abortCheck, …) so the
+  // structured-clone send cannot throw; the child reconstructs these callbacks
+  // from the forwarded flags (cancelled/aborted + {t:cancel|abort}).
+  pcSend(pc, { t: "init", opts: stripFns(opts),
     lifecycle: lc ? { jobId: lc.jobId, batchId: lc.batchId, attemptNumber: lc.attemptNumber, deadlineAt: lc.deadlineAt, attemptToken: lc.attemptToken ?? null, revokedReason: lc.revoked ? lc.revokedReason : null } : null,
     attemptId: ctx?.attemptId ?? opts.attemptId ?? null,
     companyId: ctx?.companyId ?? (opts.company as any)?.id ?? null,
     frameworkId: ctx?.frameworkId ?? (opts.framework as any)?.id ?? null,
-    cancelled: session.cancelSent });
+    cancelled: session.cancelSent, aborted: session.abortSent });
 }
 
 /** Hard deadline for a pooled job: revoke + SIGKILL the child's groups. The exit
