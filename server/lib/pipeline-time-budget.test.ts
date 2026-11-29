@@ -24,24 +24,27 @@ import { isRetryable, isConclusiveAbsence } from "../../shared/research-state.js
 
 // ── PTB01: resolver — default, env, explicit, fail-safe ──────────────────────
 test("PTB01 resolver precedence + fail-safe to default, never throws", () => {
-  assert.equal(DEFAULT_PIPELINE_TIME_BUDGET_POLICY, "wallclock");
+  // Default policy is "budgeted" (per-stage budgets on by default); the resolver
+  // fails safe to this constant for any unrecognised/absent input.
+  assert.equal(DEFAULT_PIPELINE_TIME_BUDGET_POLICY, "budgeted");
   assert.equal(PIPELINE_TIME_BUDGET_POLICY_VERSION, 1);
   const saved = process.env[PIPELINE_TIME_BUDGET_POLICY_ENV];
   try {
     delete process.env[PIPELINE_TIME_BUDGET_POLICY_ENV];
+    assert.equal(resolvePipelineTimeBudgetPolicy(), DEFAULT_PIPELINE_TIME_BUDGET_POLICY);
+    // env override is honoured; use a NON-default value to prove precedence
+    process.env[PIPELINE_TIME_BUDGET_POLICY_ENV] = "wallclock";
     assert.equal(resolvePipelineTimeBudgetPolicy(), "wallclock");
-    process.env[PIPELINE_TIME_BUDGET_POLICY_ENV] = "budgeted";
-    assert.equal(resolvePipelineTimeBudgetPolicy(), "budgeted");
     // explicit overrides env
     assert.equal(resolvePipelineTimeBudgetPolicy("shadow"), "shadow");
-    // unrecognised explicit falls through to env (still "budgeted" here)
-    assert.equal(resolvePipelineTimeBudgetPolicy("garbage"), "budgeted");
+    // unrecognised explicit falls through to env (still "wallclock" here)
+    assert.equal(resolvePipelineTimeBudgetPolicy("garbage"), "wallclock");
     // unrecognised env with no explicit → default
     process.env[PIPELINE_TIME_BUDGET_POLICY_ENV] = "nonsense";
-    assert.equal(resolvePipelineTimeBudgetPolicy(), "wallclock");
+    assert.equal(resolvePipelineTimeBudgetPolicy(), DEFAULT_PIPELINE_TIME_BUDGET_POLICY);
     // unrecognised explicit AND unset env → default
     delete process.env[PIPELINE_TIME_BUDGET_POLICY_ENV];
-    assert.equal(resolvePipelineTimeBudgetPolicy("garbage"), "wallclock");
+    assert.equal(resolvePipelineTimeBudgetPolicy("garbage"), DEFAULT_PIPELINE_TIME_BUDGET_POLICY);
   } finally {
     if (saved === undefined) delete process.env[PIPELINE_TIME_BUDGET_POLICY_ENV];
     else process.env[PIPELINE_TIME_BUDGET_POLICY_ENV] = saved;
