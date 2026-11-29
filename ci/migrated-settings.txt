@@ -1,0 +1,18 @@
+# P1.3 — MIGRATED settings manifest.
+#
+# Each id below is a setting whose production read has been MIGRATED onto the
+# ScoringProfile. The rule is "not migrated until it passes": every id here MUST
+# have a PASSING characterisation test named `characterisation[<id>]` (see
+# server/lib/scoring-profile/characterisation.test.ts), or ci/check-characterisation.py
+# FAILS the build. The characterisation test runs the ORIGINAL pre-profile
+# expression verbatim and asserts the profile reproduces it (value + type).
+#
+# Add an id here ONLY in the same change that migrates its call site AND adds its
+# passing characterisation test. Blank lines and '#' comments are ignored.
+
+# Fix 3 — SCORING_SELF_CONSISTENCY diagnostics read routed via the profile.
+selfConsistencyPasses
+
+# Switch-group knobs resolved via resolveScoringKnobs (profile branch).
+retryBudgetPerStage
+glmThinkingDisabled

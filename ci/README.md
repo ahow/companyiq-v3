@@ -47,6 +47,9 @@ providers with a network-free `MockProvider` when any of those is set.
 - `live-equivalence.mts` — **committed, reusable, read-only LIVE equivalence tool** (p1.3). Recreates the throwaway `_live_equiv_real.mts` that produced `p1.3-live-equivalence-result.md`. Fetches each target Railway service's REAL production env (read-only `variables(...)` GraphQL) and the REAL `workspace_settings` rows (a single `SELECT`), and compares the `v3-current` ScoringProfile field-by-field — on VALUE and TYPE — against the SAME references used by `equivalence.test.ts` (shared via `server/lib/scoring-profile/equivalence-refs.ts`). Exits non-zero on any mismatch, so it can gate a pre-switch check. **All secrets come from the ENVIRONMENT — nothing is hardcoded; it prints only counts, tier breakdowns, mismatch NAMES and a JSON summary — never any env/secret/workspace value.** See "Live ScoringProfile equivalence" below.
 - `equivalence-refs.ts` (`server/lib/scoring-profile/`) — the shared `refTail`/`refSff` independent env-contract references, imported by BOTH the offline `equivalence.test.ts` and the online `live-equivalence.mts`, so the two gates resolve against an identical reference and cannot silently drift.
 - `p1.3-live-equivalence-result.md` — the latest live-equivalence run (PASS; 1264 checks, 0 mismatches across the `worker` and `app` services) + the item-3 service-coverage conclusion.
+- `migrated-settings.txt` — the **characterisation manifest**: the list of setting ids that have been migrated onto the ScoringProfile. Every id here MUST have a PASSING `characterisation[<id>]` test ("not migrated until it passes"). Append an id only in the same commit that adds its characterisation test.
+- `check-characterisation.py` — the **characterisation-coverage gate**. Runs the characterisation test file(s) (`node --import tsx --test`), parses the `characterisation[<id>]` TAP results, and FAILS if any id in `migrated-settings.txt` has no passing characterisation test (missing or broken). Behaviour is covered by `server/lib/characterisation-check.test.ts`. **Not yet wired into the live workflow** — ship via `characterisation-gate-ci-wiring.patch` (see below). The characterisation tests themselves already run inside `bash ci/run-tests.sh`; this gate adds the manifest-COVERAGE guarantee on top.
+- `characterisation-gate-ci-wiring.patch` — **apply-by-hand patch** that adds the `python3 ci/check-characterisation.py` step to `.github/workflows/ci.yml`. Same `workflows`-permission caveat as the other wiring patches; apply with `git apply ci/characterisation-gate-ci-wiring.patch`. **Until applied, the coverage gate does NOT run in CI** (the manifest + helper + tests are committed and runnable locally).
 - `p0.2-provider-usage.md` — Mistral/MiniMax usage finding + key-removal notes.
 - `triage-results.tsv` / `triage.sh` — the one-time triage evidence + script.
   (The raw `triage.log` is produced locally but gitignored via `*.log`.)
@@ -104,6 +107,63 @@ It is a **loader ↔ registry+env** consistency proof (complementary to, not a
 substitute for, the characterisation tests — see "Characterisation tests" below).
 It is **not** wired into `.github/workflows/ci.yml` (it needs live prod
 credentials); run it manually before a profile switch.
+
+## Characterisation tests (the "not migrated until it passes" rule)
+
+Migrating a setting off a direct `process.env`/`workspace_settings` read and onto
+the ScoringProfile changes *how* a value is resolved. A **characterisation test**
+pins down that it does **not** change *what* value is resolved: it asserts the new
+profile value equals the verbatim OLD expression, on **value and type**, across a
+set of representative env/workspace scenarios.
+
+### The rule
+
+**A setting is not "migrated" until its characterisation test passes.** Concretely:
+
+1. When you route a setting through the profile, add a `characterise({ ... })` test
+   for it (see below), capturing the **old expression verbatim** as the oracle.
+2. Add the setting's id to `ci/migrated-settings.txt` **in the same commit**.
+3. `ci/check-characterisation.py` then enforces that every id in the manifest has a
+   PASSING `characterisation[<id>]` test — a migrated setting with a missing or
+   broken characterisation test fails CI.
+
+This makes the migration safe-by-construction: you cannot silently land a migration
+whose resolved value drifts from the pre-migration behaviour.
+
+### Writing one
+
+`server/lib/scoring-profile/characterisation.ts` exports the `characterise()`
+helper. It registers a `node:test` case named `characterisation[<settingId>]` that,
+for each scenario, resolves the profile (forced to `v3-current`) and asserts
+`profile.get(field)` `deepStrictEqual`s — and has the same `typeof` as — the old
+expression evaluated against the same `(env, workspaceSettings)`:
+
+```ts
+import { characterise } from "./characterisation.js";
+
+characterise({
+  settingId: "selfConsistencyPasses",      // -> test "characterisation[selfConsistencyPasses]"
+  profileField: "selfConsistencyPasses",   // defaults to settingId when omitted
+  oldExpr: (env) => Math.max(1, parseInt(env.SCORING_SELF_CONSISTENCY || "3", 10)),
+  scenarios: [
+    { env: {} },                            // unset
+    { env: { SCORING_SELF_CONSISTENCY: "5" } },
+    { env: { SCORING_SELF_CONSISTENCY: "1" } },
+  ],
+});
+```
+
+Worked examples live in `server/lib/scoring-profile/characterisation.test.ts`
+(the Fix-3 `selfConsistencyPasses` diagnostics migration, plus `retryBudgetPerStage`
+and `glmThinkingDisabled`). Keep `oldExpr` byte-for-byte faithful to the code being
+replaced, and choose scenarios from the **valid/representative** input space the
+production env actually uses (don't contrive invalid inputs where the old and new
+expressions were never intended to agree).
+
+The characterisation test files run as part of `bash ci/run-tests.sh` (so the
+assertions gate CI directly); `ci/check-characterisation.py` adds the manifest
+coverage guarantee on top. The coverage gate is shipped as
+`ci/characterisation-gate-ci-wiring.patch` (token cannot push workflow files).
 
 ## Branch protection on `main`
 

@@ -1,0 +1,14 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 3725d04..d3ba36e 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -119,6 +119,9 @@ jobs:
+       - name: Run non-quarantined test suite
+         run: bash ci/run-tests.sh
+ 
++      - name: ScoringProfile characterisation coverage gate ("not migrated until it passes")
++        run: python3 ci/check-characterisation.py
++
+       - name: Guard against hardcoded API keys in ai-providers.ts
+         run: python3 ci/check-no-hardcoded-keys.py
+ 

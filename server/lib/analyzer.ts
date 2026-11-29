@@ -4687,7 +4687,18 @@ export async function analyzeCompanyMeasures(opts: {
     return gradedBy && gradedBy !== scoringProvider && !gradedBy.includes("+");
   }).length;
   const defaultScoreUsed = allMeasureResultsFlat.filter((r) => r.score === 0 && r.confidence === "Low" && !r.abstained).length;
-  const selfConsistencyPasses = Math.max(1, parseInt(process.env.SCORING_SELF_CONSISTENCY || "3", 10));
+  // P1.3 (Fix 3): the self-consistency DIAGNOSTICS pass count is now governed by
+  // the ScoringProfile — the SAME `selfConsistencyPasses` field the live S1 path
+  // reads via resolveScoringKnobs — instead of reading process.env directly here.
+  // For v3-current this resolves to the identical legacy value
+  // (Math.max(1, parseInt(SCORING_SELF_CONSISTENCY||"3",10)||3)); a characterisation
+  // test (server/lib/scoring-profile/characterisation.test.ts) proves it reproduces
+  // the original expression verbatim. The S1 pass-count fix (resolveScoringKnobs /
+  // L657,L665) is deliberately UNCHANGED. The fallback preserves behaviour for any
+  // direct caller invoked without a resolved profile.
+  const selfConsistencyPasses = settings.scoringProfile
+    ? settings.scoringProfile.get<number>("selfConsistencyPasses")
+    : Math.max(1, parseInt(process.env.SCORING_SELF_CONSISTENCY || "3", 10));
 
   const scoringDiagnostics = {
     totalMeasures: measuresTotal,
