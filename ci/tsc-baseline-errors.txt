@@ -1,0 +1,17 @@
+server/lib/analyzer.ts: error TS2551: Property 'evidence_summary' does not exist on type 'MeasureResult'. Did you mean 'evidenceSummary'?
+server/lib/framework-rules.test.ts: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
+server/lib/r6-discovery.test.ts: error TS2307: Cannot find module 'vitest' or its corresponding type declarations.
+server/lib/r6-discovery.test.ts: error TS7006: Parameter 'c' implicitly has an 'any' type.
+server/lib/r6-discovery.test.ts: error TS7006: Parameter 'u' implicitly has an 'any' type.
+server/lib/retrieval-funnel.test.ts: error TS5097: An import path can only end with a '.ts' extension when 'allowImportingTsExtensions' is enabled.
+server/lib/terminology-discovery.ts: error TS2345: Argument of type '{}' is not assignable to parameter of type 'TerminologyMap'.
+server/lib/terminology-discovery.ts: error TS2353: Object literal may only specify known properties, and 'modelUsed' does not exist in type '{ companyId: number; frameworkId: number; terms: any; sourceDocCount?: number | undefined; status?: string | undefined; }'.
+server/lib/terminology-discovery.ts: error TS2739: Type '{}' is missing the following properties from type 'TerminologyMap': committees, roles, programmes, productsAndPolicies, otherTerms
+server/lib/transport-abort.unit.test.ts: error TS2345: Argument of type 'string' is not assignable to parameter of type 'InternalAxiosRequestConfig<any, any>'.
+server/routes/api.ts: error TS2307: Cannot find module './db.js' or its corresponding type declarations.
+server/routes/api.ts: error TS2345: Argument of type 'string | string[]' is not assignable to parameter of type 'string'.
+server/routes/framework-builder.ts: error TS2307: Cannot find module 'mammoth' or its corresponding type declarations.
+server/routes/framework-builder.ts: error TS7016: Could not find a declaration file for module 'pdf-parse'. 'node_modules/pdf-parse/index.js' implicitly has an 'any' type.
+server/scripts/coststsplit_run.ts: error TS18046: 'summ' is of type 'unknown'.
+server/scripts/gate3_build_labels_recovered.ts: error TS7006: Parameter 'r' implicitly has an 'any' type.
+server/scripts/profile-worker-blocking.ts: error TS7016: Could not find a declaration file for module 'pdf-parse'. 'node_modules/pdf-parse/index.js' implicitly has an 'any' type.

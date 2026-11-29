@@ -251,6 +251,73 @@ export function providerMockModeEnabled(): boolean {
   );
 }
 
+// ─── ItemB part 1: refuse mock mode in a production / Railway runtime ─────────
+// Mock mode NEVER makes real scoring calls; if it ever activated in production it
+// would persist non-scores over real data. We refuse to start in that case.
+//
+// Detection is deliberately CONSERVATIVE: the presence of ANY Railway runtime
+// marker (project/service/environment ids, deploy id, replica id, the private
+// domain, …) — regardless of which environment it names — is treated as a
+// production-grade runtime where mock mode must never run. NODE_ENV=production is
+// also treated as production. Kept as a small, exported, side-effect-free helper
+// so it is unit-testable.
+export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const present = (name: string) => typeof env[name] === "string" && env[name]!.trim() !== "";
+  // Any Railway runtime marker ⇒ a real Railway runtime (prod OR preview): block.
+  const RAILWAY_MARKERS = [
+    "RAILWAY_ENVIRONMENT",
+    "RAILWAY_ENVIRONMENT_NAME",
+    "RAILWAY_ENVIRONMENT_ID",
+    "RAILWAY_PROJECT_ID",
+    "RAILWAY_PROJECT_NAME",
+    "RAILWAY_SERVICE_ID",
+    "RAILWAY_SERVICE_NAME",
+    "RAILWAY_DEPLOYMENT_ID",
+    "RAILWAY_REPLICA_ID",
+    "RAILWAY_PRIVATE_DOMAIN",
+    "RAILWAY_PUBLIC_DOMAIN",
+    "RAILWAY_STATIC_URL",
+  ];
+  if (RAILWAY_MARKERS.some(present)) return true;
+  if ((env.NODE_ENV || "").trim().toLowerCase() === "production") return true;
+  return false;
+}
+
+// Throws a hard startup error when mock mode is enabled inside a production/Railway
+// runtime. Called at provider init (startup). Exported for unit testing.
+export function assertMockModeSafe(env: NodeJS.ProcessEnv = process.env): void {
+  const mockEnabled =
+    ((env.AI_PROVIDER_MODE || "").trim().toLowerCase() === "mock") ||
+    ["1", "true"].includes((env.LLM_MOCK || "").trim().toLowerCase()) ||
+    ["1", "true"].includes((env.MOCK_PROVIDERS || "").trim().toLowerCase());
+  if (mockEnabled && isProductionRuntime(env)) {
+    throw new Error(
+      "[ai-providers] FATAL: mock provider mode (AI_PROVIDER_MODE=mock / MOCK_PROVIDERS / LLM_MOCK) " +
+      "is enabled in a production/Railway runtime. Mock mode never makes real scoring calls and would " +
+      "persist non-scores over production data — refusing to start. Unset the mock flag(s) in this environment.",
+    );
+  }
+}
+
+// ─── ItemB part 2: unambiguous non-scoring sentinel for mock/stub responses ──
+// A mock/stub provider response must NEVER be coerceable to a real score. The
+// mock returns this explicit JSON sentinel for every `json:true` completion; the
+// scorer (server/lib/analyzer.ts) recognises it via `isUnscoredSentinel` and
+// resolves the measure to an ABSTAINED "Insufficient evidence" cell (excluded
+// from the answered-measures denominator) rather than a score-0 "No".
+export const UNSCORED_SENTINEL = "__CIQ_UNSCORED__";
+
+// True when a parsed model response is the explicit non-scoring sentinel (mock /
+// stub mode). Shared so analyzer and tests use one definition.
+export function isUnscoredSentinel(parsed: any): boolean {
+  if (!parsed || typeof parsed !== "object") return false;
+  return (
+    parsed.unscored === true ||
+    parsed.ciq_unscored === true ||
+    parsed.verdict === UNSCORED_SENTINEL
+  );
+}
+
 // ─── Provider Interface ──────────────────────────────────────────────────────
 
 export interface AIProvider {
@@ -318,9 +385,19 @@ class MockProvider implements AIProvider {
     }
     opts.onUsage?.({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, mock: true });
     opts.onMeta?.({ finishReason: "stop", truncated: false });
-    // A minimal, structurally-valid payload. Callers that expect JSON get an empty
-    // object; prose callers get a short string. No scoring verdict is implied.
-    return opts.json ? "{}" : `[mock:${this.name}] no-op response`;
+    // ItemB part 2: a mock JSON response must be UNAMBIGUOUSLY NON-SCORING so the
+    // scorer can never coerce it to a real verdict. Previously this returned "{}"
+    // which the scorer read as score 0 → a valid-looking "No" that could persist.
+    // Now it returns an explicit unscored sentinel (recognised by
+    // isUnscoredSentinel → abstained "Insufficient evidence", excluded from the
+    // answered denominator). Prose callers still get a short no-op string.
+    return opts.json
+      ? JSON.stringify({
+          unscored: true,
+          verdict: UNSCORED_SENTINEL,
+          evidenceSummary: `[mock:${this.name}] non-scoring stub — measure left unscored`,
+        })
+      : `[mock:${this.name}] no-op response`;
   }
 }
 
@@ -995,6 +1072,10 @@ function initProviders() {
   });
   providers.set("kimi", kimi);
 
+  // ItemB part 1: refuse to activate mock mode in a production/Railway runtime.
+  // Throws a hard startup error BEFORE any provider is replaced.
+  assertMockModeSafe();
+
   // CI / offline: replace every real provider with a network-free mock so no
   // test can make a paid call. OFF by default (see providerMockModeEnabled).
   if (providerMockModeEnabled()) {
@@ -1032,7 +1113,7 @@ export function __setProvidersForTests(list: AIProvider[]): () => void {
 }
 
 /** TEST-ONLY: the real transport classes, for adapter-level abort tests. */
-export const __providerClassesForTests = { ClaudeProvider, OpenAICompatibleProvider, GeminiProvider };
+export const __providerClassesForTests = { ClaudeProvider, OpenAICompatibleProvider, GeminiProvider, MockProvider };
 
 export function getAvailableProviders(): AIProvider[] {
   return Array.from(providers.values()).filter((p) => p.isAvailable());

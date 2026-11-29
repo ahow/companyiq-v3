@@ -1,6 +1,6 @@
 import * as storage from "../storage.js";
 import { coerceDataPatterns } from "./framework-data-patterns.js";
-import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider } from "./ai-providers.js";
+import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider, isUnscoredSentinel } from "./ai-providers.js";
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
@@ -5109,6 +5109,37 @@ async function scoreSingleMeasurePass(opts: {
     });
 
     const parsed = extractAndParseJSON(text);
+
+    // ItemB part 2: a non-scoring (stub / mock / explicit abstain) response must
+    // NEVER be coerced into a real score. The mock-provider mode returns an
+    // explicit unscored sentinel; if we ever see it (or any future abstain
+    // sentinel) we resolve the measure to an ABSTAINED "Insufficient evidence"
+    // cell — score 0 but abstained:true, which is EXCLUDED from the
+    // answered-measures denominator (see shared/verdict.ts computeCompanyScore)
+    // rather than persisted as a real score-0 "No". This guarantees no mock run
+    // can ever write a real verdict.
+    if (isUnscoredSentinel(parsed)) {
+      return {
+        measureId: measure.measureId,
+        title: measure.title,
+        definition: measure.definition,
+        category: measure.category,
+        categoryNumber: measure.categoryNumber,
+        score: 0,
+        coverage: null,
+        confidence: "Low",
+        evidenceSummary:
+          typeof parsed.evidenceSummary === "string" && parsed.evidenceSummary.trim() !== ""
+            ? parsed.evidenceSummary
+            : "Unscored: non-scoring (stub/abstain) model response — excluded from the answered-measures denominator rather than scored \"No\".",
+        quotes: [],
+        verdict: "Insufficient evidence",
+        verdictNuance: null,
+        displayOrder: measure.displayOrder,
+        abstained: true,
+        _gradedBy: gradedBy,
+      } as MeasureResult & { _gradedBy?: string };
+    }
 
     // I45: Structured output validation — enforce expected schema fields and types.
     // If the LLM returns unexpected types, coerce to safe defaults rather than

@@ -7,9 +7,5 @@
 server/lib/batch-resilience-policy.test.ts
 server/lib/eligibility-flags.test.ts
 server/lib/job-isolation.integration.test.ts
-server/lib/job-isolation.test.ts
-server/lib/pipeline-time-budget.test.ts
 server/lib/r6-discovery.test.ts
-server/lib/scoring-cancellation.unit.test.ts
 server/lib/stage-instrumentation.test.ts
-server/lib/transport-abort.unit.test.ts
