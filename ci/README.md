@@ -1,0 +1,99 @@
+# CI gate (`ci/`) — Phase 0 safety scaffolding
+
+This directory holds the CI gate for the auto-deploying `main` branch (plan item
+**P0.1**) plus supporting artefacts for **P0.2** (hardcoded-key removal). The
+GitHub Actions workflow is `.github/workflows/ci.yml`.
+
+## What runs in CI (every PR + pushes to non-main branches)
+
+The workflow spins up **Postgres 16** and **Redis 7** service containers, pushes
+the Drizzle schema, then runs — each step mirrors a command validated locally:
+
+| Step | Script / command | Purpose |
+|------|------------------|---------|
+| tsc baseline gate | `ci/check-tsc-baseline.sh` | Fails only if the `tsc --noEmit` diagnostic count **rises above** `ci/tsc-baseline.txt`. Freezes the standing backlog without blocking PRs on it. |
+| Test suite | `ci/run-tests.sh` | `node --import tsx --test` over all `*.test.ts` **except** those in `ci/quarantine.txt`. |
+| Hardcoded-key guard | `ci/check-no-hardcoded-keys.py` | Fails if key-shaped literals appear in `server/lib/ai-providers.ts`. |
+| Secret scan (tree) | `gitleaks detect --no-git` | Scans the working tree using `.gitleaks.toml`. **Blocking.** |
+| Secret scan (history) | `gitleaks detect` | Scans branch commit history. **Non-blocking** (`continue-on-error`) — pre-existing history findings are a manual purge decision (see `p0.2-provider-usage.md`). |
+
+**No paid provider calls:** the workflow sets `AI_PROVIDER_MODE=mock`,
+`MOCK_PROVIDERS=1`, `LLM_MOCK=1`. `server/lib/ai-providers.ts` replaces all real
+providers with a network-free `MockProvider` when any of those is set.
+
+## Files in this directory
+
+- `quarantine.txt` — test files EXCLUDED by the gate (one path per line).
+- `quarantine-issues.md` — per-file tracking note + failure reason + fix ordering.
+- `tsc-baseline.txt` — frozen diagnostic count (currently **65**).
+- `check-tsc-baseline.sh` — the baseline gate.
+- `run-tests.sh` — the non-quarantined test runner.
+- `check-no-hardcoded-keys.py` — the ai-providers.ts key-literal guard.
+- `p0.2-provider-usage.md` — Mistral/MiniMax usage finding + key-removal notes.
+- `triage-results.tsv` / `triage.sh` — the one-time triage evidence + script.
+  (The raw `triage.log` is produced locally but gitignored via `*.log`.)
+
+## Running the checks locally
+
+```bash
+# Start Postgres + Redis locally, create ciqtest, then:
+export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/ciqtest"
+export REDIS_URL="redis://127.0.0.1:6379"
+export AI_PROVIDER_MODE=mock MOCK_PROVIDERS=1 LLM_MOCK=1
+npx drizzle-kit push --force
+
+bash ci/check-tsc-baseline.sh
+bash ci/run-tests.sh
+python3 ci/check-no-hardcoded-keys.py
+gitleaks detect --no-git --source . --config .gitleaks.toml --redact
+```
+
+## Branch protection on `main`
+
+**Status: APPLIED by this change via the GitHub API** (the token used had admin
+rights on `ahow/companyiq-v3`). The protection on `main` now requires:
+
+- the **`ci`** status check to pass before merging (`required_status_checks`,
+  strict = branch must be up to date first);
+- pull requests (direct pushes blocked), with `required_approving_review_count: 0`
+  so a solo maintainer isn't blocked on a second reviewer — change this to `1`+
+  if you want mandatory human review;
+- `enforce_admins: false` — admins can bypass in a genuine emergency;
+- force-pushes and deletions disabled; conversation resolution required.
+
+### If you need to re-apply or adjust it manually
+
+GitHub → repo **Settings → Branches → Branch protection rules → `main`**:
+
+1. **Require a pull request before merging** (set approvals to taste).
+2. **Require status checks to pass before merging** → search and select **`ci`**
+   → tick **Require branches to be up to date before merging**.
+3. (Optional) Require conversation resolution; disable force-push & deletion.
+
+Equivalent API call:
+
+```bash
+curl -X PUT \
+  -H "Authorization: Bearer <TOKEN_WITH_ADMIN>" \
+  -H "Accept: application/vnd.github+json" \
+  https://api.github.com/repos/ahow/companyiq-v3/branches/main/protection \
+  -d '{
+    "required_status_checks": { "strict": true, "checks": [ { "context": "ci" } ] },
+    "enforce_admins": false,
+    "required_pull_request_reviews": { "required_approving_review_count": 0 },
+    "restrictions": null,
+    "allow_force_pushes": false,
+    "allow_deletions": false
+  }'
+```
+
+> Note: the `ci` check only appears in the GitHub UI dropdown after the workflow
+> has run at least once. It was added by context name regardless; if the UI shows
+> it as "expected", it resolves once the first CI run completes on a PR.
+
+## Interaction with Railway auto-deploy
+
+`main` auto-deploys to production on Railway. This gate does **not** run
+deploy-blocking jobs on `main` itself; it gates the *path into* `main` by
+requiring the `ci` check on pull requests. Keep merging to `main` via PRs so the
+gate is effective.

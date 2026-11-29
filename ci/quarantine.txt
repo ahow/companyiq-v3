@@ -1,0 +1,15 @@
+# Quarantined test files — EXCLUDED by the CI test gate (P0.1).
+# One path per line, repo-relative. Lines starting with '#' and blank lines are ignored.
+# These were already failing on `main` at the time the gate was introduced
+# (triage: 2026-11-29). Freezing them stops the new gate blocking every PR on
+# day one. Each entry has a tracking note in ci/quarantine-issues.md.
+# Triage env: Postgres + Redis services, schema pushed, AI_PROVIDER_MODE=mock.
+server/lib/batch-resilience-policy.test.ts
+server/lib/eligibility-flags.test.ts
+server/lib/job-isolation.integration.test.ts
+server/lib/job-isolation.test.ts
+server/lib/pipeline-time-budget.test.ts
+server/lib/r6-discovery.test.ts
+server/lib/scoring-cancellation.unit.test.ts
+server/lib/stage-instrumentation.test.ts
+server/lib/transport-abort.unit.test.ts

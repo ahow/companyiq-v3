@@ -1,0 +1,113 @@
+name: CI
+
+# P0.1 — CI gate for the auto-deploying `main` branch.
+#
+# Runs on every pull request, and on direct pushes to any branch EXCEPT main
+# (main auto-deploys to production on Railway; we gate it via branch protection
+# requiring the "ci" check on PRs, not by running deploy-blocking jobs on main
+# itself). See ci/README.md for the branch-protection step the user must enable.
+#
+# Every command here mirrors one validated locally so the workflow faithfully
+# reproduces the local checks:
+#   - tsc baseline gate   ->  ci/check-tsc-baseline.sh
+#   - non-quarantined tests -> ci/run-tests.sh  (node --import tsx --test)
+#   - secret scan          ->  gitleaks detect (+ ci/check-no-hardcoded-keys.py)
+
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - main
+      - preview-parked
+
+# No paid provider calls anywhere: mock-provider mode is forced via env below.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      # Force the env-selected mock provider so NO test makes a paid LLM/search call.
+      AI_PROVIDER_MODE: mock
+      MOCK_PROVIDERS: "1"
+      LLM_MOCK: "1"
+      # Service-container connection strings (see `services:` below).
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/ciqtest
+      REDIS_URL: redis://localhost:6379
+      NODE_ENV: test
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ciqtest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history so gitleaks can scan commits as well as the tree.
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Push DB schema to the Postgres service
+        run: npx drizzle-kit push --force
+
+      - name: tsc diagnostic baseline gate
+        run: bash ci/check-tsc-baseline.sh
+
+      - name: Run non-quarantined test suite
+        run: bash ci/run-tests.sh
+
+      - name: Guard against hardcoded API keys in ai-providers.ts
+        run: python3 ci/check-no-hardcoded-keys.py
+
+      - name: gitleaks secret scan (working tree)
+        run: |
+          gitleaks detect \
+            --no-git \
+            --source . \
+            --config .gitleaks.toml \
+            --redact \
+            --verbose
+
+      - name: gitleaks secret scan (commit history of this branch)
+        # Scans commits introduced by the PR. Does not fail the build on
+        # pre-existing history findings — see ci/README.md / p0.2-provider-usage.md
+        # for the history-purge decision which is a manual user step.
+        continue-on-error: true
+        run: |
+          gitleaks detect \
+            --config .gitleaks.toml \
+            --redact \
+            --verbose

@@ -237,6 +237,20 @@ function recordLlmPaidCall(f: {
   });
 }
 
+// ─── Mock-provider mode (CI / offline — P0.1) ────────────────────────────────
+// When enabled, EVERY provider in the registry is replaced by a MockProvider that
+// returns a deterministic canned response and NEVER touches the network, so no
+// test (unit or integration) can make a paid LLM/search call. Env-selected and
+// OFF by default — production and local dev are entirely unaffected.
+export function providerMockModeEnabled(): boolean {
+  const v = (name: string) => (process.env[name] || "").trim().toLowerCase();
+  return (
+    v("AI_PROVIDER_MODE") === "mock" ||
+    v("LLM_MOCK") === "1" || v("LLM_MOCK") === "true" ||
+    v("MOCK_PROVIDERS") === "1" || v("MOCK_PROVIDERS") === "true"
+  );
+}
+
 // ─── Provider Interface ──────────────────────────────────────────────────────
 
 export interface AIProvider {
@@ -271,6 +285,43 @@ export interface AIProvider {
     // Absent ⇒ identical behaviour to before.
     signal?: AbortSignal;
   }): Promise<string>;
+}
+
+// ─── Mock Provider (CI / offline only) ───────────────────────────────────────
+// Returns a deterministic, schema-plausible response without any network I/O.
+// Used only when providerMockModeEnabled() is true.
+class MockProvider implements AIProvider {
+  name: string;
+  model: string;
+  family: string;
+  constructor(name: string, model: string, family: string) {
+    this.name = name;
+    this.model = model;
+    this.family = family;
+  }
+  isAvailable(): boolean {
+    return true;
+  }
+  async complete(opts: {
+    system: string;
+    prompt: string;
+    maxTokens?: number;
+    json?: boolean;
+    temperature?: number;
+    allowTruncated?: boolean;
+    onUsage?: (rawUsage: any) => void;
+    onMeta?: (m: { finishReason?: string | null; truncated?: boolean }) => void;
+    signal?: AbortSignal;
+  }): Promise<string> {
+    if (opts.signal?.aborted) {
+      throw cancellationFromSignal(opts.signal, `mock:${this.name}`);
+    }
+    opts.onUsage?.({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, mock: true });
+    opts.onMeta?.({ finishReason: "stop", truncated: false });
+    // A minimal, structurally-valid payload. Callers that expect JSON get an empty
+    // object; prose callers get a short string. No scoring verdict is implied.
+    return opts.json ? "{}" : `[mock:${this.name}] no-op response`;
+  }
 }
 
 // ─── Claude Provider ─────────────────────────────────────────────────────────
@@ -943,6 +994,17 @@ function initProviders() {
     maxOutputTokens: 4096,
   });
   providers.set("kimi", kimi);
+
+  // CI / offline: replace every real provider with a network-free mock so no
+  // test can make a paid call. OFF by default (see providerMockModeEnabled).
+  if (providerMockModeEnabled()) {
+    const names = Array.from(providers.keys());
+    for (const name of names) {
+      const real = providers.get(name)!;
+      providers.set(name, new MockProvider(real.name, real.model, real.family));
+    }
+    console.warn(`[ai-providers] MOCK MODE active — ${names.length} providers replaced with network-free mocks (no paid calls).`);
+  }
 }
 
 initProviders();
