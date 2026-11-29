@@ -183,9 +183,12 @@ def build_registry():
         if name in seen:
             continue
         seen.add(name)
-        ty, dflt, f, ln = extract_tail(name, reads[name])
+        # File only (no :line): line numbers shift with any unrelated edit, which
+        # would make the CI registry-freshness diff fail spuriously. The file path
+        # is the stable provenance; exact line is recoverable with grep.
+        ty, dflt, f, _ln = extract_tail(name, reads[name])
         reg.append({"id": name, "env": name, "wsKey": None, "type": ty, "default": dflt,
-                    "precedence": "env-only", "source": f + ":" + str(ln), "klass": "tail", "realFn": None})
+                    "precedence": "env-only", "source": f, "klass": "tail", "realFn": None})
     return reg
 
 

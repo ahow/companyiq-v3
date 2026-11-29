@@ -110,8 +110,11 @@ process.on("exit", cleanup);
 /** Image-only (scanned) PDF: no text layer → must go through OCR. */
 function scannedPdf(name: string, caption: string, size = "1100x340"): string {
   const out = join(WORK, name);
+  // Pin an explicit font: a bare ImageMagick install (e.g. CI) ships no default
+  // font, so -annotate would fail with "unable to read font". fonts-dejavu-core
+  // (installed in the CI workflow) provides DejaVu-Sans.
   execFileSync("convert", ["-size", size, "xc:white", "-gravity", "center",
-    "-pointsize", "38", "-annotate", "+0+0", caption, out]);
+    "-font", "DejaVu-Sans", "-pointsize", "38", "-annotate", "+0+0", caption, out]);
   return out;
 }
 /** Real text-layer PDF via weasyprint (parseable by pdftotext/pdf-parse). */
