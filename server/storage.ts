@@ -2747,7 +2747,7 @@ export async function failJob(jobId: number, error: string, ownership?: AttemptO
       last_progress_at = ${now},
       progress_detail = ${detail}::jsonb
     WHERE id = ${jobId}
-    RETURNING batch_id, status, company_id
+    RETURNING batch_id, status, company_id, framework_id
   `);
   let row: any = null;
   let batchTerminal = false;
@@ -2793,9 +2793,12 @@ export async function failJob(jobId: number, error: string, ownership?: AttemptO
         // with no prior completed run still rolls out of its transient status to
         // 'failed', exactly as before. Only touches transient statuses, so an
         // already-settled company (e.g. 'idle'/'completed') is never overwritten.
+        // Scope to the cancelled job's framework so a completed run under a
+        // DIFFERENT framework can never leak its score onto this company.
         await restoreCompanyToLastCompleted(Number(companyId), {
           onlyIfStatusIn: INTERMEDIATE_STATUSES,
           fallbackStatus: "failed",
+          frameworkId: row?.framework_id != null ? Number(row.framework_id) : undefined,
         });
       } else {
         // Genuine final failure (retries exhausted on a still-running batch): roll

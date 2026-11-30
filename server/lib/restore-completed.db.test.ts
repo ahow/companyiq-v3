@@ -1,9 +1,12 @@
 /**
  * Regression (DB-backed) for the cancel-path completed-state preservation fix.
  *
- * Bug (MICHELIN, company 145): a company that COMPLETED in batch N lost its
- * completed status + score when a LATER batch that re-enqueued it was cancelled —
- * the cancel/cleanup path forced analysis_status='idle' / total_score=0.
+ * Bug (MICHELIN — company id 145, "COMPAGNIE GENERALE DES ETABLISSEMENTS
+ * MICHELIN SCA"; 145 is the companies.id, NOT a score — its real last completed
+ * score was 0/36 from batch 2760 under framework 26): a company that COMPLETED in
+ * batch N lost its completed status + score when a LATER batch that re-enqueued it
+ * was cancelled — the cancel/cleanup path forced analysis_status='idle' /
+ * total_score=0.
  *
  * These tests exercise the REAL restore helpers (server/lib/restore-completed.ts)
  * that every cancel/orphan reset site now routes through:
@@ -41,7 +44,11 @@ async function main() {
   const { pool } = await import("../db.js");
 
   const tag = `restore-${Date.now()}`;
-  const ids = { user: 0, ws: 0, fw: 0, michelin: 0, fresh: 0, settled: 0, batchN: 0, batchNp1: 0 };
+  const ids = {
+    user: 0, ws: 0, fw: 0, michelin: 0, fresh: 0, settled: 0, batchN: 0, batchNp1: 0,
+    // Two-framework case (Case E).
+    multi: 0, fwA: 0, fwB: 0, batchA: 0, batchB: 0, batchAcancel: 0,
+  };
 
   const one = async (q: any) => (await db.execute(q)).rows[0] as any;
   const colScore = async (id: number) =>
@@ -53,9 +60,12 @@ async function main() {
     ids.ws = (await one(sql`INSERT INTO workspaces(name,slug,owner_id) VALUES(${tag},${tag},${ids.user}) RETURNING id`)).id;
     ids.fw = (await one(sql`INSERT INTO frameworks(workspace_id,name,is_active) VALUES(${ids.ws},${`${tag}-fw`},true) RETURNING id`)).id;
 
-    // MICHELIN: completed in batch N (score 145, 12/20 measures), currently stuck
-    // 'fetching' (re-examine reset nulled total_score, batch N+1 start moved it off
-    // 'completed'), batch N+1 then cancelled.
+    // MICHELIN: completed in batch N, currently stuck 'fetching' (re-examine reset
+    // nulled total_score, batch N+1 start moved it off 'completed'), batch N+1 then
+    // cancelled. The seeded totalScore below is an ARBITRARY non-zero fixture (145,
+    // chosen only so the assertion proves the value survives rather than resetting to
+    // 0/null) — it is NOT MICHELIN's real score (which was 0/36); 145 is coincidentally
+    // MICHELIN's company id in prod, but here it is just a distinctive test value.
     ids.michelin = (await one(sql`INSERT INTO companies(workspace_id,name,analysis_status,total_score) VALUES(${ids.ws},${`${tag} MICHELIN`},'fetching',NULL) RETURNING id`)).id;
     // A company re-enqueued with NO prior completed run, also stuck 'fetching'.
     ids.fresh = (await one(sql`INSERT INTO companies(workspace_id,name,analysis_status,total_score) VALUES(${ids.ws},${`${tag} FRESH`},'fetching',NULL) RETURNING id`)).id;
@@ -123,6 +133,59 @@ async function main() {
     const outD3 = await restoreCompanyToLastCompleted(ids.fresh, { onlyIfStatusIn: INTERMEDIATE_STATUSES, fallbackStatus: "failed" });
     const d3 = await colScore(ids.fresh);
     check("D3: guarded fallback marks a no-history transient company failed", d3.analysis_status === "failed" && outD3 === "fallback", { d3, outD3 });
+
+    // ─── Case E: framework scoping (cross-framework score must NOT leak) ───────
+    // One company completed under TWO different frameworks with DIFFERENT scores.
+    // Framework B's completed run is made MORE RECENT than A's, so an UNSCOPED
+    // restore (ORDER BY completed_at) would always pick B. Scoping to the cancelled
+    // job's framework must override recency and pick that framework's own score.
+    ids.fwA = (await one(sql`INSERT INTO frameworks(workspace_id,name,is_active) VALUES(${ids.ws},${`${tag}-fwA`},true) RETURNING id`)).id;
+    ids.fwB = (await one(sql`INSERT INTO frameworks(workspace_id,name,is_active) VALUES(${ids.ws},${`${tag}-fwB`},true) RETURNING id`)).id;
+    ids.batchA = (await one(sql`INSERT INTO batch_runs(workspace_id,framework_id,status) VALUES(${ids.ws},${ids.fwA},'completed') RETURNING id`)).id;
+    ids.batchB = (await one(sql`INSERT INTO batch_runs(workspace_id,framework_id,status) VALUES(${ids.ws},${ids.fwB},'completed') RETURNING id`)).id;
+    ids.multi = (await one(sql`INSERT INTO companies(workspace_id,name,analysis_status,total_score) VALUES(${ids.ws},${`${tag} MULTI`},'fetching',NULL) RETURNING id`)).id;
+
+    // Framework A completed run: score 30 (5/15). Older.
+    await db.execute(sql`INSERT INTO analysis_jobs(workspace_id,batch_id,company_id,company_name,framework_id,status,completed_at)
+      VALUES(${ids.ws},${ids.batchA},${ids.multi},${`${tag} MULTI`},${ids.fwA},'completed',NOW() - INTERVAL '1 hour')`);
+    await db.execute(sql`INSERT INTO analysis_results(workspace_id,batch_id,framework_id,framework_name,results_data,companies_count)
+      VALUES(${ids.ws},${ids.batchA},${ids.fwA},${`${tag}-fwA`},${JSON.stringify([
+        { companyId: ids.multi, companyName: `${tag} MULTI`, totalScore: 30, measuresMetCount: 5, measuresTotalCount: 15 },
+      ])}::jsonb,1)`);
+    // Framework B completed run: score 70 (14/18). Newer (would win an unscoped restore).
+    await db.execute(sql`INSERT INTO analysis_jobs(workspace_id,batch_id,company_id,company_name,framework_id,status,completed_at)
+      VALUES(${ids.ws},${ids.batchB},${ids.multi},${`${tag} MULTI`},${ids.fwB},'completed',NOW())`);
+    await db.execute(sql`INSERT INTO analysis_results(workspace_id,batch_id,framework_id,framework_name,results_data,companies_count)
+      VALUES(${ids.ws},${ids.batchB},${ids.fwB},${`${tag}-fwB`},${JSON.stringify([
+        { companyId: ids.multi, companyName: `${tag} MULTI`, totalScore: 70, measuresMetCount: 14, measuresTotalCount: 18 },
+      ])}::jsonb,1)`);
+
+    // E1: cancel under framework A → restore A's score (30), NOT the newer B (70).
+    await db.execute(sql`UPDATE companies SET analysis_status='fetching', total_score=NULL, measures_met_count=NULL, measures_total_count=NULL WHERE id=${ids.multi}`);
+    const outE1 = await restoreCompanyToLastCompleted(ids.multi, { frameworkId: ids.fwA, fallbackStatus: "idle" });
+    const e1 = await colScore(ids.multi);
+    check("E1: cancel under framework A restores A's score (30), not newer B (70)", e1.analysis_status === "completed" && Number(e1.total_score) === 30 && e1.measures_met_count === 5 && e1.measures_total_count === 15 && outE1 === "completed", { e1, outE1 });
+
+    // E2: cancel under framework B → restore B's score (70).
+    await db.execute(sql`UPDATE companies SET analysis_status='analyzing', total_score=NULL, measures_met_count=NULL, measures_total_count=NULL WHERE id=${ids.multi}`);
+    const outE2 = await restoreCompanyToLastCompleted(ids.multi, { frameworkId: ids.fwB, fallbackStatus: "idle" });
+    const e2 = await colScore(ids.multi);
+    check("E2: cancel under framework B restores B's score (70)", e2.analysis_status === "completed" && Number(e2.total_score) === 70 && e2.measures_met_count === 14 && e2.measures_total_count === 18 && outE2 === "completed", { e2, outE2 });
+
+    // E3: bulk startup-cleanup also scopes per-framework. Stick MULTI into an
+    //     intermediate state whose MOST RECENT job is under framework A → bulk must
+    //     restore A's score (30), never the newer framework-B run (70).
+    await db.execute(sql`UPDATE companies SET analysis_status='analyzing', total_score=NULL, measures_met_count=NULL, measures_total_count=NULL WHERE id=${ids.multi}`);
+    // Make the framework-A job the most recent job for MULTI (higher id) so
+    // intermediate_fw derives framework A as the orphaned framework. Use a NEW
+    // cancelled batch under framework A (the analysis_jobs (batch_id, company_id)
+    // unique index forbids reusing batchA for a second MULTI job).
+    ids.batchAcancel = (await one(sql`INSERT INTO batch_runs(workspace_id,framework_id,status) VALUES(${ids.ws},${ids.fwA},'cancelled') RETURNING id`)).id;
+    await db.execute(sql`INSERT INTO analysis_jobs(workspace_id,batch_id,company_id,company_name,framework_id,status)
+      VALUES(${ids.ws},${ids.batchAcancel},${ids.multi},${`${tag} MULTI`},${ids.fwA},'failed')`);
+    await restoreIntermediateCompaniesToLastCompleted();
+    const e3 = await colScore(ids.multi);
+    check("E3: bulk restore scopes to orphaned framework A (score 30, not B's 70)", e3.analysis_status === "completed" && Number(e3.total_score) === 30 && e3.measures_met_count === 5 && e3.measures_total_count === 15, e3);
   } finally {
     // Cleanup in FK-safe order.
     try {

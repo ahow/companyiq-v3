@@ -478,7 +478,9 @@ async function runFetchPhase(opts: {
     // a COMPLETED result from an earlier run, restore that (status + score) instead
     // of degrading it. Only a company with no prior completed run falls back to
     // 'idle'. See server/lib/restore-completed.ts (MICHELIN company 145 regression).
-    await restoreCompanyToLastCompleted(companyId, { fallbackStatus: "idle" });
+    // Scope the restore to THIS framework so a completed run under a different
+    // framework can never leak its score onto the cancelled run.
+    await restoreCompanyToLastCompleted(companyId, { frameworkId: framework.id, fallbackStatus: "idle" });
     return { fetchedCount: 0, totalAccepted: 0 };
   }
 
@@ -1290,7 +1292,8 @@ async function runFetchPhase(opts: {
   if (cancelCheck?.()) {
     // Cancelled mid-fetch (post-discovery): restore last completed state if one
     // exists instead of degrading to 'idle'. See restore-completed.ts / company 145.
-    await restoreCompanyToLastCompleted(companyId, { fallbackStatus: "idle" });
+    // Scope to THIS framework so a different framework's completed score can't leak.
+    await restoreCompanyToLastCompleted(companyId, { frameworkId: framework.id, fallbackStatus: "idle" });
     return { fetchedCount: 0, totalAccepted: discoveryResult.documents.length };
   }
 
