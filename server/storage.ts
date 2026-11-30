@@ -2353,9 +2353,36 @@ export async function setBatchRunStatus(batchId: number, status: string, reason?
   return true;
 }
 
-/** Mark a batch's snapshot as successfully saved. */
-export async function markBatchSnapshotSaved(batchId: number) {
-  await db.execute(sql`UPDATE batch_runs SET snapshot_saved = TRUE WHERE id = ${batchId}`);
+/**
+ * Mark a batch's snapshot as successfully saved.
+ *
+ * Conditional: only flips snapshot_saved=TRUE when at least one analysis_results
+ * row actually exists for the batch. Previously this was an unconditional UPDATE,
+ * so a batch that finalised with zero scored jobs (saveAnalysisResultsForBatch
+ * writes no row in that case) still had snapshot_saved flipped TRUE — a false
+ * "results saved" state (observed concretely on batch 2272: snapshot_saved=TRUE
+ * but zero analysis_results rows). Returns whether the flag was actually flipped.
+ */
+export async function markBatchSnapshotSaved(
+  batchId: number,
+  // Test seam: lets unit tests inject a fake executor (matches the repo's
+  // `execute`/`fenceDb` seam convention). Defaults to the real db.execute.
+  deps: { execute?: (query: any) => Promise<any> } = {},
+): Promise<boolean> {
+  const execute = deps.execute ?? ((query: any) => db.execute(query));
+  const res = await execute(sql`
+    UPDATE batch_runs SET snapshot_saved = TRUE
+    WHERE id = ${batchId}
+      AND EXISTS (SELECT 1 FROM analysis_results WHERE batch_id = ${batchId})
+  `);
+  const flipped = ((res as any)?.rowCount ?? 0) > 0;
+  if (!flipped) {
+    console.warn(
+      "[Storage] markBatchSnapshotSaved: batch " + batchId +
+      " has no analysis_results row — snapshot_saved left FALSE",
+    );
+  }
+  return flipped;
 }
 
 /** Mark a batch as needing a snapshot save (failed on first attempt). */
