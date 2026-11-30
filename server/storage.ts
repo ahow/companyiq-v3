@@ -8,6 +8,7 @@ import { buildRunKey, computeProgressSnapshot, deploymentFingerprintFromEnvironm
 import { promoteHardeningFields } from "./lib/framework-v2/promote-hardening-fields.js";
 import { registrableDomainOf, classifySuggestedBucket, type SuggestedBucket } from "./lib/provenance.js";
 import { diagTags, getDiagContext } from "./lib/diag-context.js";
+import { restoreCompanyToLastCompleted, INTERMEDIATE_STATUSES } from "./lib/restore-completed.js";
 import { frozenCorpusContentHashReuse, frameworkScopeConfigEnrichEnabled, frozenCorpusFrameworkScopedEnabled } from "./lib/scoring-fix-flags.js";
 import { enrichFrameworkScopeConfig } from "./lib/framework-scope-config.js";
 import { type AttemptOwnership, type FenceDb, runFencedWrite, fenceLogScore, fenceLogTerminal, dispatchRevokedReason, lockJobAndBatch, claimPredicate, successCompletionPredicate, failureRecordPredicate, ownershipFromContext } from "./lib/lifecycle-fence.js";
@@ -2746,7 +2747,7 @@ export async function failJob(jobId: number, error: string, ownership?: AttemptO
       last_progress_at = ${now},
       progress_detail = ${detail}::jsonb
     WHERE id = ${jobId}
-    RETURNING batch_id, status, company_id
+    RETURNING batch_id, status, company_id, framework_id
   `);
   let row: any = null;
   let batchTerminal = false;
@@ -2783,12 +2784,32 @@ export async function failJob(jobId: number, error: string, ownership?: AttemptO
   const companyId = row?.company_id;
   if (finalFailed && companyId != null) {
     try {
-      await db.execute(sql`
-        UPDATE companies
-        SET analysis_status = 'failed'
-        WHERE id = ${Number(companyId)}
-          AND analysis_status IN ('fetching','fetched','analyzing','queued','processing')
-      `);
+      if (batchTerminal) {
+        // The job is only "failed" because its BATCH is terminal (cancelled /
+        // superseded) — NOT a genuine per-company analysis failure. Never let a
+        // cancel degrade a company that already has a COMPLETED result from an
+        // earlier run (MICHELIN company 145 regression): restore its last good
+        // completed state (status + score + measures) when one exists. A company
+        // with no prior completed run still rolls out of its transient status to
+        // 'failed', exactly as before. Only touches transient statuses, so an
+        // already-settled company (e.g. 'idle'/'completed') is never overwritten.
+        // Scope to the cancelled job's framework so a completed run under a
+        // DIFFERENT framework can never leak its score onto this company.
+        await restoreCompanyToLastCompleted(Number(companyId), {
+          onlyIfStatusIn: INTERMEDIATE_STATUSES,
+          fallbackStatus: "failed",
+          frameworkId: row?.framework_id != null ? Number(row.framework_id) : undefined,
+        });
+      } else {
+        // Genuine final failure (retries exhausted on a still-running batch): roll
+        // the company out of its frozen transient status to 'failed' as before.
+        await db.execute(sql`
+          UPDATE companies
+          SET analysis_status = 'failed'
+          WHERE id = ${Number(companyId)}
+            AND analysis_status IN ('fetching','fetched','analyzing','queued','processing')
+        `);
+      }
     } catch (e) {
       console.warn(`[DIAG][failJob] best-effort company transient-status reset failed company=${companyId} job=${jobId}: ${String((e as any)?.message ?? e)}`);
     }
