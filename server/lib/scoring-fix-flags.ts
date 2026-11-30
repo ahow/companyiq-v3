@@ -801,6 +801,18 @@ export function csvRunManifestExportEnabled(): boolean {
   return envOnDefaultFalse("CSV_RUN_MANIFEST_EXPORT");
 }
 
+// ── F4b — CONFIDENCE_FLAGS_EXPORT ────────────────────────────────────────────
+/** Default OFF. When ON, the CSV export appends two read-only retrieval
+ *  "confidence flag" columns at the END of each row ("No Own Document
+ *  (Confidence)" and "Largest Own Doc Unused (Confidence)"), computed purely from
+ *  the already-stored per-company diag://retrieval-v1 sidecars + corpus docs via
+ *  shared/retrieval-confidence.ts. Verdict-neutral; when OFF the CSV is
+ *  byte-for-byte unchanged. (The per-company UI surfaces the same flags
+ *  unconditionally — they are additive display with no byte-stability concern.) */
+export function confidenceFlagsExportEnabled(): boolean {
+  return envOnDefaultFalse("CONFIDENCE_FLAGS_EXPORT");
+}
+
 // ── F5 — PINNED_DOCUMENTS_ENABLED ────────────────────────────────────────────
 /** Default OFF. Completeness flag for pinned-document pipeline consumption. The
  *  pipeline already consumes company.pinnedDocuments unconditionally (a no-op
