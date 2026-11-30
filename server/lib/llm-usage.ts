@@ -17,6 +17,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isIsolatedChild, sendToParent } from "./isolation-ipc.js";
+import { drainBufferWithDeadline, endPoolWithCap } from "./sink-drain.js";
 
 // ─── Attribution context (propagated via AsyncLocalStorage) ──────────────────
 
@@ -304,6 +305,10 @@ let flushTimer: NodeJS.Timeout | null = null;
 let flushing = false;
 let usagePool: import("pg").Pool | null = null;
 let shutdownHooked = false;
+let closed = false;
+// Hold the exact listener reference so closeUsagePool() can detach it. A fired
+// beforeExit after close would otherwise re-open the pool via flushUsage().
+let onExitHook: (() => void) | null = null;
 
 async function getUsagePool(): Promise<import("pg").Pool> {
   if (usagePool) return usagePool;
@@ -322,7 +327,50 @@ async function getUsagePool(): Promise<import("pg").Pool> {
   return usagePool;
 }
 
+/**
+ * Close the dedicated usage pool and stop its flush timer (graceful shutdown /
+ * integration-test teardown). The flush timer is unref()'d so it never blocks exit
+ * on its own, but the pool's idle sockets do — this ends them. Safe to call when no
+ * pool was ever opened (lazy), and safe to call repeatedly.
+ */
+export async function closeUsagePool(): Promise<void> {
+  // Stop the periodic flusher and detach the exit listeners FIRST, so nothing
+  // re-arms the timer or races the final drain below. (A re-opened pool was the
+  // source of the lingering idle sockets that kept `node --test` alive ~30s.)
+  if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+  if (onExitHook) {
+    process.removeListener("SIGTERM", onExitHook);
+    process.removeListener("SIGINT", onExitHook);
+    process.removeListener("beforeExit", onExitHook);
+    onExitHook = null;
+  }
+  shutdownHooked = false;
+  // FINAL DRAIN: persist every buffered row BEFORE the pool is ended, so no
+  // cost-ledger row is ever dropped on shutdown. flushUsage() no-ops while
+  // `closed` is true, so the drain must run with `closed` STILL false; it is set
+  // true only afterwards to block any re-open. The drain is WALL-CLOCK bounded
+  // (≈5s): if the DB is unreachable it stops at the deadline, logs the count of
+  // rows it could not persist, and proceeds so shutdown stays bounded.
+  try {
+    await drainBufferWithDeadline({
+      label: "llm-usage",
+      bufferLength: () => usageBuffer.length,
+      flushing: () => flushing,
+      flushOnce: flushUsage,
+    });
+  } catch { /* best-effort: teardown must never throw */ }
+  // Now block any future re-open and release the pool.
+  closed = true;
+  const p = usagePool;
+  usagePool = null;
+  if (!p) return;
+  try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("usage"); } catch { /* diagnostics optional */ }
+  // Cap end() too, so an in-flight connect to a down DB cannot re-hang close.
+  try { await endPoolWithCap(() => p.end()); } catch { /* already ended */ }
+}
+
 function ensureFlusher(): void {
+  if (closed) return; // after teardown, never re-arm the timer or re-hook exit
   if (!flushTimer) {
     flushTimer = setInterval(() => { void flushUsage(); }, FLUSH_INTERVAL_MS);
     // Telemetry must never keep the process alive on its own.
@@ -330,10 +378,10 @@ function ensureFlusher(): void {
   }
   if (!shutdownHooked) {
     shutdownHooked = true;
-    const onExit = () => { void flushUsage(); };
-    process.once("SIGTERM", onExit);
-    process.once("SIGINT", onExit);
-    process.once("beforeExit", onExit);
+    onExitHook = () => { void flushUsage(); };
+    process.once("SIGTERM", onExitHook);
+    process.once("SIGINT", onExitHook);
+    process.once("beforeExit", onExitHook);
   }
 }
 
@@ -368,6 +416,7 @@ export function __usageBufferLengthForTests(): number {
 }
 
 async function flushUsage(): Promise<void> {
+  if (closed) return; // never re-open the pool once teardown has started
   if (flushing || usageBuffer.length === 0) return;
   flushing = true;
   const batch = usageBuffer.splice(0, FLUSH_MAX_ROWS); // bound one INSERT's size

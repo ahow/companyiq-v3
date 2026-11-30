@@ -20,7 +20,7 @@ Object.assign(process.env, {
 delete process.env.REDIS_URL;
 delete process.env.MAX_CONCURRENT_SUBPROC; // baseline default (6) under test
 
-const { runPipelineIsolated, isolationEnabled, childPgBudget, classifyIsolatedOutcome, pipelineTimeoutMs, __testing, __startupGateTesting } = await import("./job-isolation.js");
+const { runPipelineIsolated, isolationEnabled, childPgBudget, classifyIsolatedOutcome, pipelineTimeoutMs, stripFns, __testing, __startupGateTesting } = await import("./job-isolation.js");
 const { isRetriableError, fenceCancelledResult } = await import("./retry-policy.js");
 const { PG_PARENT_RESERVE } = await import("../db.js");
 const { spawn } = await import("node:child_process");
@@ -105,6 +105,161 @@ test("2. cancel: parent cancelCheck → child returns Cancelled", async () => {
   console.log(`# cancel: returned after ${Date.now() - t0}ms error=${r.error}`);
   assert.equal(r.success, false);
   assert.equal(r.error, "Cancelled");
+  await sleep(100);
+  await assertNoLeaks();
+});
+
+// ── Fix 4 (production incident): the init IPC message is serialized with v8
+// structured clone (serialization:"advanced"), which THROWS on any function-valued
+// field. The old send did `{ ...opts, cancelCheck: undefined }` — it stripped
+// cancelCheck but left abortCheck (a live fn), so child.send(init) threw, the throw
+// was swallowed, and the child never started. stripFns removes EVERY function field.
+test("Fix 4: stripFns removes all function-valued fields, preserves everything else", () => {
+  const nested = { a: 1 };
+  const arr = [1, 2, 3];
+  const d = new Date("2026-01-01");
+  const input = {
+    cancelCheck: () => true,
+    abortCheck: () => false,
+    method: function () { return 1; },
+    arrow: (x: number) => x,
+    workspaceId: 1,
+    name: "x",
+    zero: 0,
+    flag: false,
+    nil: null,
+    undef: undefined,
+    nested,
+    arr,
+    d,
+  };
+  const out: any = stripFns(input as any);
+  // every function field gone
+  assert.equal("cancelCheck" in out, false);
+  assert.equal("abortCheck" in out, false);
+  assert.equal("method" in out, false);
+  assert.equal("arrow" in out, false);
+  // every non-function field preserved (value-wise). stripFns now deep-rebuilds
+  // plain objects/arrays (dropping function fields at any depth), so these are
+  // value-equal copies rather than the same references. Non-plain objects
+  // (Date/Map/Set) are passed through by identity because rebuilding them would
+  // corrupt them.
+  assert.equal(out.workspaceId, 1);
+  assert.equal(out.name, "x");
+  assert.equal(out.zero, 0);
+  assert.equal(out.flag, false);
+  assert.equal(out.nil, null);
+  assert.equal("undef" in out, true);
+  assert.equal(out.undef, undefined);
+  assert.deepEqual(out.nested, nested);
+  assert.deepEqual(out.arr, arr);
+  assert.equal(out.d, d); // Date passed through by identity (clone-safe as-is)
+  // input not mutated
+  assert.equal(typeof (input as any).cancelCheck, "function");
+  // the stripped result must actually be structured-cloneable (the real failure mode)
+  assert.doesNotThrow(() => structuredClone(out));
+});
+
+// ── Fix 4 follow-up: the original stripFns was SHALLOW — it only dropped top-level
+// function fields. A function nested inside opts (opts.hooks.onProgress, a function
+// element in an array, a function deep in a config tree) survived and still made
+// structuredClone throw "could not be cloned", reproducing the exact init-send
+// failure one level down. stripFns is now DEEP: it removes function-valued fields at
+// every depth and the result is always structured-cloneable.
+test("Fix 4 (deep): stripFns removes NESTED function fields, keeps nested data clone-safe", () => {
+  const date = new Date("2026-02-02T00:00:00.000Z");
+  const map = new Map([["k", 1]]);
+  const set = new Set([1, 2, 3]);
+  const input: any = {
+    topFn: () => 1,
+    workspaceId: 7,
+    hooks: { onProgress: () => {}, onDone: function () {}, label: "cb" },
+    nested: { deep: { cb: () => {}, keep: "v", deeper: { fn: () => {}, n: 42 } } },
+    arr: [1, () => {}, { inner: () => {}, ok: true }],
+    date,
+    map,
+    set,
+  };
+  const out: any = stripFns(input as any);
+
+  // The real failure mode: a nested function must NOT make structuredClone throw.
+  assert.doesNotThrow(() => structuredClone(out), "deep-stripped object must be clone-safe");
+
+  // Function fields gone at every depth.
+  assert.equal("topFn" in out, false);
+  assert.equal("onProgress" in out.hooks, false);
+  assert.equal("onDone" in out.hooks, false);
+  assert.equal("cb" in out.nested.deep, false);
+  assert.equal("fn" in out.nested.deep.deeper, false);
+  assert.equal("inner" in out.arr[2], false);
+
+  // Non-function data preserved value-wise at every depth.
+  assert.equal(out.workspaceId, 7);
+  assert.equal(out.hooks.label, "cb");
+  assert.equal(out.nested.deep.keep, "v");
+  assert.equal(out.nested.deep.deeper.n, 42);
+  assert.equal(out.arr[0], 1);
+  assert.equal(out.arr[1], undefined); // function array element becomes undefined, index preserved
+  assert.equal(out.arr.length, 3);
+  assert.equal(out.arr[2].ok, true);
+
+  // Non-plain objects passed through by identity (rebuilding would corrupt them).
+  assert.equal(out.date, date);
+  assert.equal(out.map, map);
+  assert.equal(out.set, set);
+
+  // Input not mutated.
+  assert.equal(typeof input.topFn, "function");
+  assert.equal(typeof input.hooks.onProgress, "function");
+  assert.equal(typeof input.nested.deep.deeper.fn, "function");
+});
+
+// ── Fix 4 (deep): a self-referential (cyclic) opts object must not hang or throw;
+// the cycle is broken defensively and the result stays clone-safe.
+test("Fix 4 (deep): stripFns breaks cycles and stays clone-safe", () => {
+  const input: any = { a: 1, child: { fn: () => {} } };
+  input.self = input; // cycle
+  input.child.back = input.child; // nested cycle
+  const out: any = stripFns(input as any);
+  assert.doesNotThrow(() => structuredClone(out), "cyclic input must still produce a clone-safe result");
+  assert.equal(out.a, 1);
+  assert.equal("fn" in out.child, false);
+  assert.equal(out.self, undefined); // cycle broken
+  assert.equal(out.child.back, undefined); // nested cycle broken
+});
+
+// ── Fix 4 regression: a job dispatched with a FUNCTION field in opts (abortCheck)
+// must START. Before the fix the init send threw "could not be cloned", the throw
+// was swallowed, and the child never received init → startup timeout. Reaching the
+// fixture's return at all proves init crossed the IPC boundary.
+test("Fix 4: a function field in opts does NOT stop the child starting", async () => {
+  process.env.FIXTURE_MODE = "fn-field-start";
+  const r: any = await inCtx(() => runPipelineIsolated(mkOpts({ abortCheck: () => false })));
+  assert.equal(r.success, true, `child started and returned success (got ${JSON.stringify(r)})`);
+  assert.notEqual(r.pid, process.pid, "ran in a forked child, not the parent");
+  // init opts had abortCheck stripped by the parent; job-child reconstructs it from
+  // the abort flag, so the child still sees abortCheck as a function.
+  assert.equal(r.abortCheckWasFunction, true, "child reconstructed opts.abortCheck as a function");
+  await assertNoLeaks();
+});
+
+// ── Fix 4: abort-flush through the isolated path. The parent cannot send the
+// abortCheck fn; it polls opts.abortCheck and forwards {t:"abort"} once. The child
+// sets an abort flag and reconstructs abortCheck so abort-flush runs in isolated
+// mode. Abort is DISTINCT from cancel: the job finishes with success:true (partial
+// flush), NOT "Cancelled", and h.isCancelled() stays false.
+test("Fix 4: abort is forwarded to the child and abort-flush runs (success, not cancel)", async () => {
+  process.env.FIXTURE_MODE = "abort-echo";
+  let aborted = false;
+  setTimeout(() => { aborted = true; }, 1000);
+  const t0 = Date.now();
+  const r: any = await inCtx(() => runPipelineIsolated(mkOpts({ abortCheck: () => aborted })));
+  console.log(`# abort-flush: returned after ${Date.now() - t0}ms sawAbort=${r.sawAbort} cancelledAtEnd=${r.cancelledAtEnd}`);
+  assert.equal(r.success, true, "abort flushes partial work: success, not a discard");
+  assert.notEqual(r.error, "Cancelled", "abort must not be conflated with cancel");
+  assert.equal(r.abortCheckWasFunction, true, "child reconstructed opts.abortCheck");
+  assert.equal(r.sawAbort, true, "the reconstructed abortCheck flipped true inside the child");
+  assert.equal(r.cancelledAtEnd, false, "cancel path was NOT triggered by abort");
   await sleep(100);
   await assertNoLeaks();
 });
