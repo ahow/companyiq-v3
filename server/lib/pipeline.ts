@@ -27,6 +27,7 @@
  */
 
 import * as storage from "../storage.js";
+import { restoreCompanyToLastCompleted } from "./restore-completed.js";
 import { coerceDataPatterns } from "./framework-data-patterns.js";
 import { getDiagContext, setDiagStage, diagTags, startStageTimer, runWithChildTimer } from "./diag-context.js";
 import { faultTimeoutMs, maybeFireCancel } from "./fault-inject.js";
@@ -473,7 +474,11 @@ async function runFetchPhase(opts: {
   console.log(`[${companyName}] ${cachedDocs.length} cached documents available from previous runs`);
 
   if (cancelCheck?.()) {
-    await storage.updateCompany(companyId, workspaceId, { analysisStatus: "idle" });
+    // Cancelled mid-fetch: do NOT blindly force 'idle' — if the company already has
+    // a COMPLETED result from an earlier run, restore that (status + score) instead
+    // of degrading it. Only a company with no prior completed run falls back to
+    // 'idle'. See server/lib/restore-completed.ts (MICHELIN company 145 regression).
+    await restoreCompanyToLastCompleted(companyId, { fallbackStatus: "idle" });
     return { fetchedCount: 0, totalAccepted: 0 };
   }
 
@@ -1283,7 +1288,9 @@ async function runFetchPhase(opts: {
   }
 
   if (cancelCheck?.()) {
-    await storage.updateCompany(companyId, workspaceId, { analysisStatus: "idle" });
+    // Cancelled mid-fetch (post-discovery): restore last completed state if one
+    // exists instead of degrading to 'idle'. See restore-completed.ts / company 145.
+    await restoreCompanyToLastCompleted(companyId, { fallbackStatus: "idle" });
     return { fetchedCount: 0, totalAccepted: discoveryResult.documents.length };
   }
 
