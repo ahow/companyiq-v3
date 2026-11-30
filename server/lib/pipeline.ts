@@ -30,6 +30,7 @@ import * as storage from "../storage.js";
 import { coerceDataPatterns } from "./framework-data-patterns.js";
 import { getDiagContext, setDiagStage, diagTags, startStageTimer, runWithChildTimer } from "./diag-context.js";
 import { faultTimeoutMs, maybeFireCancel } from "./fault-inject.js";
+import { resolveDeadlines } from "./deadlines.js";
 import { LifecycleCancelledError, isLifecycleCancelledError, requireOwnershipForBatchWrite, revokeAttempt, createOperationScope, OperationAbortedError, isOperationAbortedError, type OperationScope } from "./lifecycle-fence.js";
 import { searchCompanyDocuments, runTargetedDisclosureQuery, resolveCikForCompany, type DiscoveryResult } from "./discovery.js";
 import {
@@ -113,7 +114,16 @@ export function isIssuerSummaryFromDiagnosticsEnabled(): boolean {
 // PDFs can take 60–90s to download, so the per-document timeout must exceed the
 // processor's binary fetch timeout (FETCH_TIMEOUT_BINARY, default 90s) to let a
 // legitimately slow download finish instead of being cut off and marked dead.
-const PIPELINE_TIMEOUT_MS = parseInt(process.env.PIPELINE_TIMEOUT_MS || "540000", 10); // 9 min
+// P0.3 (timeout inversion): both pipeline deadlines come from the single source of
+// truth in deadlines.ts. PIPELINE_TIMEOUT_MS is the HARD backstop (= soft + flush
+// grace) enforced by the withTimeout guillotine below; PIPELINE_SOFT_DEADLINE_MS is
+// the SOFT deadline that fires FIRST, flipping an abort flag so the pipeline flushes
+// its partial scores (F3 abort-flush → analysisStatus='partial') and returns a
+// terminal-but-saved result BEFORE the hard backstop — which in turn is below the
+// job watchdog. See deadlines.ts for the ordering guarantee and prod-sizing rationale.
+const _DEADLINES = resolveDeadlines();
+const PIPELINE_TIMEOUT_MS = _DEADLINES.pipelineHardTimeoutMs; // HARD backstop
+const PIPELINE_SOFT_DEADLINE_MS = _DEADLINES.pipelineDeadlineMs; // SOFT: flush partial first
 const FETCH_PHASE_BUDGET_MS = parseInt(process.env.FETCH_PHASE_BUDGET_MS || "360000", 10); // 6 min default; prod=1200000 (20 min)
 // Longer fetch-phase budget used ONLY for re-examine / re-run (recheck) jobs.
 // First-pass batch jobs keep FETCH_PHASE_BUDGET_MS; recheck jobs run alone with
@@ -4643,6 +4653,18 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
   let pipelineTimedOut = false;
   const effectiveCancel = () => (cancelCheck?.() ?? false) || pipelineTimedOut;
 
+  // P0.3 (timeout inversion): the SOFT pipeline deadline. It fires BEFORE the hard
+  // withTimeout backstop (and well before the job watchdog). When it fires we flip
+  // this flag, which composes into the abortCheck threaded to runAnalyzePhase, so
+  // the scoring loop stops at its next checkpoint and takes the EXISTING F3
+  // abort-flush path — persisting the measures scored so far and marking the company
+  // 'partial' (a terminal-but-saved result) instead of being hard-killed by the
+  // watchdog with all partial work lost. The hard withTimeout below remains only as
+  // a last-resort backstop if the flush itself wedges. The timer is armed and
+  // cleared alongside the hard guillotine further down.
+  let pipelineSoftDeadlineHit = false;
+  const softAbortCheck = () => (abortCheck?.() ?? false) || pipelineSoftDeadlineHit;
+
   // PR 1 · Change 4: instantiate the per-batch dedupe registry ONCE per pipeline
   // run. Threaded into runAnalyzePhase → analyzeCompanyMeasures so re-retrieval
   // can fire at most 1x per (company, measure) per batch. Cost gate.
@@ -4820,7 +4842,9 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
         boostScoringTokens,
         // Job-lifecycle F3 (abort-flush): per-job operator abort check, threaded
         // SEPARATELY from cancelCheck (a batch cancel discards; a job abort flushes).
-        abortCheck,
+        // P0.3: composed with the SOFT pipeline-deadline flag so a deadline flush
+        // takes the SAME partial-save path as an operator abort.
+        abortCheck: softAbortCheck,
       });
 
       if (!analysis) {
@@ -4930,9 +4954,22 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
     }
   })());
 
-  // Apply the hard pipeline timeout
+  // Apply the hard pipeline timeout (BACKSTOP). This is the last-resort guillotine
+  // below the job watchdog; it only fires if the SOFT-deadline partial-save flush
+  // (below) itself wedges past the grace window.
   // TEST-ONLY: equals PIPELINE_TIMEOUT_MS unless DIAG_FAULT_INJECT targets this batch/job.
-  const pipelineDeadlineMs = faultTimeoutMs("pipeline_timeout", PIPELINE_TIMEOUT_MS, { batchId, companyId });
+  const pipelineHardMs = faultTimeoutMs("pipeline_timeout", PIPELINE_TIMEOUT_MS, { batchId, companyId });
+  // P0.3: arm the SOFT deadline so a slow job flushes partial scores FIRST. Fires
+  // strictly before the hard backstop (soft = hard - flush grace, by construction in
+  // deadlines.ts). unref so it can never keep the process alive on its own; cleared
+  // in the finally once the race settles. A fault-injected tiny hard backstop still
+  // wins the race (soft stays at its real value), preserving existing timeout tests.
+  let pipelineSoftTimer: NodeJS.Timeout | undefined = setTimeout(() => {
+    pipelineSoftDeadlineHit = true;
+    const elapsed = Math.round((Date.now() - pipelineStart) / 1000);
+    console.warn(`[${companyName}] PIPELINE SOFT DEADLINE after ${elapsed}s (limit ${Math.round(PIPELINE_SOFT_DEADLINE_MS / 1000)}s) — signalling partial-save abort-flush before hard backstop/watchdog`);
+  }, PIPELINE_SOFT_DEADLINE_MS);
+  pipelineSoftTimer.unref?.();
   // Lifecycle — REVOCATION PATHS (independent; all converge on revokeAttempt):
   //   #1 worker JOB_TIMEOUT watchdog  → worker.ts processJob watchdog timer
   //      (revokeAttempt(lifecycle, "job_watchdog_timeout")).
@@ -4951,7 +4988,7 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
   try {
     const diagResult = await withTimeout(
       pipelinePromise,
-      pipelineDeadlineMs,
+      pipelineHardMs,
       `[${companyName}] pipeline`,
       () => revokeAttempt(pipelineLifecycle, "pipeline_timeout"),
     );
@@ -4982,8 +5019,8 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
         error: JSON.stringify({
           type: "timeout",
           elapsedSeconds: elapsed,
-          limitSeconds: Math.round(pipelineDeadlineMs / 1000),
-          message: `Pipeline timed out after ${elapsed}s (limit: ${pipelineDeadlineMs / 1000}s)`,
+          limitSeconds: Math.round(pipelineHardMs / 1000),
+          message: `Pipeline timed out after ${elapsed}s (limit: ${pipelineHardMs / 1000}s)`,
         }),
       });
       return {
@@ -4996,5 +5033,9 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
       };
     }
     throw timeoutError;
+  } finally {
+    // P0.3: disarm the soft-deadline timer once the race has settled (success,
+    // partial-flush, hard timeout, or throw) so it can never fire late.
+    if (pipelineSoftTimer) { clearTimeout(pipelineSoftTimer); pipelineSoftTimer = undefined; }
   }
 }
