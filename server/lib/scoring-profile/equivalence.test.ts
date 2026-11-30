@@ -1,7 +1,7 @@
 // P1.3 — field-by-field equivalence test (the HARD MERGE GATE).
 //
 // Proves that the `v3-current` ScoringProfile reproduces today's EXACT production
-// behaviour, field by field, for every (workspace × setting) pair across all 511
+// behaviour, field by field, for every (workspace × setting) pair across all 513
 // registered settings (≈ the plan's ~413; see INVENTORY.md "Count reconciliation").
 //
 // For each setting the test derives the legacy effective value straight from the
@@ -14,7 +14,7 @@
 //   Tier 2 — core-sff (94): cross-checked against the REAL exported accessor in
 //            `scoring-fix-flags.ts` (resolved by the registry's `realFn`), which
 //            reads process.env exactly as production does.
-//   Tier 3 — tail   (390): cross-checked against an INDEPENDENT reference resolver
+//   Tier 3 — tail   (392): cross-checked against an INDEPENDENT reference resolver
 //            that re-implements the documented env contract (parse + default)
 //            without reference to the loader's switch.
 //
@@ -219,7 +219,7 @@ test("equivalence tier 2: core-sff == real scoring-fix-flags accessors + contrac
 // ─────────────────────────────────────────────────────────────────────────────
 test("equivalence tier 3: tail == independent env-contract reference (value matrix)", () => {
   const tail = SETTINGS_REGISTRY.filter((s) => s.klass === "tail");
-  assert.equal(tail.length, 390, "tail count drifted — regenerate registry");
+  assert.equal(tail.length, 392, "tail count drifted — regenerate registry");
 
   // Value matrix per setting: unset, empty, a concrete value, and a numeric edge.
   const makeEnvs = (spec: SettingSpec): Record<string, string>[] => {
@@ -272,5 +272,5 @@ test("equivalence: v3-current covers every registered setting + virtual fields",
       `loader does not resolve registered setting '${spec.id}'`,
     );
   }
-  assert.equal(SETTINGS_REGISTRY.length, 511, "registry total drifted — regenerate + re-baseline");
+  assert.equal(SETTINGS_REGISTRY.length, 513, "registry total drifted — regenerate + re-baseline");
 });
