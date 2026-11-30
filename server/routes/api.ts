@@ -33,7 +33,10 @@ import { extractVerdictOverrideReason } from "../lib/verdict-override.js";
 // never affects scores/verdicts; attached to responses as metadata only.
 import { buildManifest, deriveResearchStatus, researchStatusCsvColumns, deriveEvidenceCompleteness, deriveQuoteReuse } from "../../shared/research-state.js";
 // RC1: checklist embedding content check flags (central scoring-fix flags module).
-import { rc1EmbeddingContentCheckEnabled, rc1ChecklistContentFetchChars, p1CorpusRefreshEndpointEnabled, frameworkLineageFreezeEnabled, freezeFrameworkKey, csvRunManifestExportEnabled, scoringVoteExportEnabled, attributionManualDomainsAtGateEnabled, pinnedDocumentsEnabled, unionOwnDomains, normalizeDomain, snapshotNonDefaultScoringFixFlags, formatVoteString, runHeaderFullFlagSnapshotEnabled, readSelfConsistencyVoteFromTrace, checklistSourceTypeClassifyEnabled } from "../lib/scoring-fix-flags.js";
+import { rc1EmbeddingContentCheckEnabled, rc1ChecklistContentFetchChars, p1CorpusRefreshEndpointEnabled, frameworkLineageFreezeEnabled, freezeFrameworkKey, csvRunManifestExportEnabled, scoringVoteExportEnabled, attributionManualDomainsAtGateEnabled, pinnedDocumentsEnabled, unionOwnDomains, normalizeDomain, snapshotNonDefaultScoringFixFlags, formatVoteString, runHeaderFullFlagSnapshotEnabled, readSelfConsistencyVoteFromTrace, checklistSourceTypeClassifyEnabled, confidenceFlagsExportEnabled } from "../lib/scoring-fix-flags.js";
+// Read-only retrieval confidence flags (own-document discovery/starvation signals).
+// Single source of truth shared with the per-company UI so both compute identically.
+import { computeRetrievalConfidenceFlags, RETRIEVAL_CONFIDENCE_CSV_HEADERS } from "../../shared/retrieval-confidence.js";
 // BUG 6 helper: reused to decide whether a measure carries first-party (non
 // third-party-host) evidence when deriving the BUG 2 insufficient-evidence label.
 import { isThirdPartyHost } from "../lib/eligibility-flags.js";
@@ -295,7 +298,35 @@ apiRouter.get("/companies/:id", async (req: Request, res: Response) => {
       /* additive/best-effort; never block the company read */
     }
 
-    res.json({ company: enrichedCompany, scores, documents, researchStatus, evidenceFunnel, evidenceCompleteness, quoteReuse });
+    // Read-only retrieval confidence flags (own-document discovery/starvation
+    // signals). Computed via the SHARED helper so the per-company UI and the CSV
+    // export produce IDENTICAL booleans. Always attached (display-only, additive);
+    // never affects any score/verdict. The flags need per-doc char lengths, which
+    // getAcceptedDocuments does not carry, so resolve them with one SELECT-only
+    // query. Best-effort: on any failure the field is omitted and the UI shows no
+    // chips (never a false positive).
+    let retrievalConfidence: any = null;
+    try {
+      const lRes = await db.execute(sql`
+        SELECT d.url AS url,
+               COALESCE(dc.content_length, length(d.content), 0) AS len
+        FROM documents d
+        LEFT JOIN document_content dc ON dc.id = d.content_id
+        WHERE d.company_id = ${company.id} AND d.gate_verdict = 'accept'
+      `);
+      const corpusDocs = (lRes.rows as any[])
+        .filter((lr) => lr && lr.url)
+        .map((lr) => ({ url: String(lr.url), lengthChars: Number(lr.len) || 0 }));
+      retrievalConfidence = computeRetrievalConfidenceFlags({
+        companyDomain: (company as any).domain ?? null,
+        documents: corpusDocs,
+        measureScores: scores,
+      });
+    } catch {
+      /* additive/best-effort; never block the company read */
+    }
+
+    res.json({ company: enrichedCompany, scores, documents, researchStatus, evidenceFunnel, evidenceCompleteness, quoteReuse, retrievalConfidence });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -2451,6 +2482,11 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
     // F4 CSV_RUN_MANIFEST_EXPORT (default off): add a run-header section + per-company
     // corpus columns. When OFF the CSV is byte-for-byte unchanged.
     const manifestOn = csvRunManifestExportEnabled();
+    // F4b CONFIDENCE_FLAGS_EXPORT (default off): append two read-only own-document
+    // retrieval confidence columns per row. Computed via the shared helper from the
+    // already-stored per-measure diag sidecars + the company's accepted corpus docs.
+    // When OFF the column set is byte-for-byte unchanged.
+    const confidenceOn = confidenceFlagsExportEnabled();
     // "Analysis Status" surfaces partial companies (soft-deadline/operator abort-flush)
     // distinctly from fully 'completed' ones, so a partial run is never read as complete
     // in the exported spreadsheet. Sourced from the per-company snapshot manifest.
@@ -2480,7 +2516,11 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
     const corpusHeaders = manifestOn
       ? ["Corpus Hash", "Docs In Corpus", "Corpus Frozen At", "Replay (Y/N)"]
       : [];
-    const headers = [...baseHeaders, ...measureHeaders, "Source Documents", ...researchHeaders, ...corpusHeaders];
+    // F4b per-company confidence columns appended at the very end of each row.
+    const confidenceHeaders = confidenceOn
+      ? [RETRIEVAL_CONFIDENCE_CSV_HEADERS.noOwnDocumentFound, RETRIEVAL_CONFIDENCE_CSV_HEADERS.largestOwnDocumentNotUsed]
+      : [];
+    const headers = [...baseHeaders, ...measureHeaders, "Source Documents", ...researchHeaders, ...corpusHeaders, ...confidenceHeaders];
 
     // ── F4 CSV_RUN_MANIFEST_EXPORT: gather run manifest + per-company frozen-corpus
     //    data (only when the flag is ON; otherwise this block is skipped and the CSV
@@ -2540,6 +2580,50 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
         // export continues with blank corpus cells).
         if (runHeaderFullFlagSnapshotEnabled()) {
           console.warn("[export] freeze-key/frozen-corpus lookup failed:", (err as any)?.message ?? err);
+        }
+      }
+    }
+
+    // ── F4b CONFIDENCE_FLAGS_EXPORT: batch-load the per-company data the flags need
+    //    that the snapshot rows do not carry — the company's own domain, and the
+    //    char length of each accepted corpus document (to find the "largest own
+    //    document"). SELECT-only, best-effort: any failure leaves the maps empty and
+    //    the confidence cells blank rather than failing the export. The diag fed-chunk
+    //    data itself already rides on each row's measureScores[].quotes sidecars. ────
+    const companyDomainById = new Map<number, string>();
+    // companyId -> array of { url, lengthChars } for every gate-accepted doc.
+    const corpusDocsByCompany = new Map<number, Array<{ url: string; lengthChars: number }>>();
+    if (confidenceOn) {
+      const companyIds = Array.from(new Set(
+        rows.map((r: any) => Number(r.companyId)).filter((n: number) => Number.isFinite(n))
+      ));
+      if (companyIds.length > 0) {
+        try {
+          const dRes = await db.execute(sql`
+            SELECT id, domain FROM companies WHERE id = ANY(${companyIds})
+          `);
+          for (const cr of (dRes.rows as any[])) {
+            if (cr && cr.id != null) companyDomainById.set(Number(cr.id), String(cr.domain ?? ""));
+          }
+        } catch (err) {
+          console.warn("[export] confidence company-domain lookup failed:", (err as any)?.message ?? err);
+        }
+        try {
+          const lRes = await db.execute(sql`
+            SELECT d.company_id AS company_id, d.url AS url,
+                   COALESCE(dc.content_length, length(d.content), 0) AS len
+            FROM documents d
+            LEFT JOIN document_content dc ON dc.id = d.content_id
+            WHERE d.company_id = ANY(${companyIds}) AND d.gate_verdict = 'accept'
+          `);
+          for (const lr of (lRes.rows as any[])) {
+            if (!lr || lr.company_id == null || !lr.url) continue;
+            const cid = Number(lr.company_id);
+            if (!corpusDocsByCompany.has(cid)) corpusDocsByCompany.set(cid, []);
+            corpusDocsByCompany.get(cid)!.push({ url: String(lr.url), lengthChars: Number(lr.len) || 0 });
+          }
+        } catch (err) {
+          console.warn("[export] confidence doc-length lookup failed:", (err as any)?.message ?? err);
         }
       }
     }
@@ -2701,7 +2785,24 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
         ];
       }
 
-      const rowValues = [...baseValues, ...measureValues, sourceDocs, ...researchValues, ...corpusValues];
+      // F4b per-company confidence values (only when confidenceOn; else empty array
+      // keeps the row byte-identical to today). Computed via the shared helper so the
+      // CSV and the per-company UI produce the same booleans.
+      let confidenceValues: any[] = [];
+      if (confidenceOn) {
+        const cid = Number(r.companyId);
+        const flags = computeRetrievalConfidenceFlags({
+          companyDomain: companyDomainById.get(cid) ?? null,
+          documents: corpusDocsByCompany.get(cid) ?? [],
+          measureScores: r.measureScores || [],
+        });
+        confidenceValues = [
+          flags.noOwnDocumentFound ? "YES" : "",
+          flags.largestOwnDocumentNotUsed ? "YES" : "",
+        ];
+      }
+
+      const rowValues = [...baseValues, ...measureValues, sourceDocs, ...researchValues, ...corpusValues, ...confidenceValues];
       res.write("\n" + rowValues.map(escapeCSV).join(","));
     }
 
