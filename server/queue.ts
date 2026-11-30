@@ -13,11 +13,13 @@ import type { AnalysisJobData } from "./worker.js";
 const QUEUE_NAME = "analysis";
 
 let queue: Queue | null = null;
+let queueConnection: any = null;
 
 export function getQueue(): Queue {
   if (!queue) {
+    queueConnection = getRedisConnection();
     queue = new Queue(QUEUE_NAME, {
-      connection: getRedisConnection() as any,
+      connection: queueConnection as any,
       defaultJobOptions: {
         attempts: 3,
         backoff: {
@@ -30,6 +32,35 @@ export function getQueue(): Queue {
     });
   }
   return queue;
+}
+
+/**
+ * Close the BullMQ queue and disconnect its Redis connection.
+ *
+ * BullMQ does NOT disconnect an externally-supplied IORedis instance on
+ * queue.close(), so the connection created in getQueue() must be disconnected
+ * explicitly or its socket leaks (keeps the process alive under node --test
+ * with no --test-force-exit). Idempotent and best-effort.
+ */
+export async function closeQueue(): Promise<void> {
+  try {
+    if (queue) {
+      await queue.close();
+    }
+  } catch (err: any) {
+    console.warn(`[Queue] close error (non-fatal): ${err?.message ?? err}`);
+  } finally {
+    queue = null;
+  }
+  try {
+    if (queueConnection && typeof queueConnection.disconnect === "function") {
+      queueConnection.disconnect();
+    }
+  } catch (err: any) {
+    console.warn(`[Queue] connection disconnect error (non-fatal): ${err?.message ?? err}`);
+  } finally {
+    queueConnection = null;
+  }
 }
 
 /**

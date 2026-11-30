@@ -20,7 +20,7 @@ Object.assign(process.env, {
 delete process.env.REDIS_URL;
 delete process.env.MAX_CONCURRENT_SUBPROC; // baseline default (6) under test
 
-const { runPipelineIsolated, isolationEnabled, childPgBudget, classifyIsolatedOutcome, pipelineTimeoutMs, __testing, __startupGateTesting } = await import("./job-isolation.js");
+const { runPipelineIsolated, isolationEnabled, childPgBudget, classifyIsolatedOutcome, pipelineTimeoutMs, stripFns, __testing, __startupGateTesting } = await import("./job-isolation.js");
 const { isRetriableError, fenceCancelledResult } = await import("./retry-policy.js");
 const { PG_PARENT_RESERVE } = await import("../db.js");
 const { spawn } = await import("node:child_process");
@@ -105,6 +105,89 @@ test("2. cancel: parent cancelCheck → child returns Cancelled", async () => {
   console.log(`# cancel: returned after ${Date.now() - t0}ms error=${r.error}`);
   assert.equal(r.success, false);
   assert.equal(r.error, "Cancelled");
+  await sleep(100);
+  await assertNoLeaks();
+});
+
+// ── Fix 4 (production incident): the init IPC message is serialized with v8
+// structured clone (serialization:"advanced"), which THROWS on any function-valued
+// field. The old send did `{ ...opts, cancelCheck: undefined }` — it stripped
+// cancelCheck but left abortCheck (a live fn), so child.send(init) threw, the throw
+// was swallowed, and the child never started. stripFns removes EVERY function field.
+test("Fix 4: stripFns removes all function-valued fields, preserves everything else", () => {
+  const nested = { a: 1 };
+  const arr = [1, 2, 3];
+  const d = new Date("2026-01-01");
+  const input = {
+    cancelCheck: () => true,
+    abortCheck: () => false,
+    method: function () { return 1; },
+    arrow: (x: number) => x,
+    workspaceId: 1,
+    name: "x",
+    zero: 0,
+    flag: false,
+    nil: null,
+    undef: undefined,
+    nested,
+    arr,
+    d,
+  };
+  const out: any = stripFns(input as any);
+  // every function field gone
+  assert.equal("cancelCheck" in out, false);
+  assert.equal("abortCheck" in out, false);
+  assert.equal("method" in out, false);
+  assert.equal("arrow" in out, false);
+  // every non-function field preserved (identity, not copies, for object refs)
+  assert.equal(out.workspaceId, 1);
+  assert.equal(out.name, "x");
+  assert.equal(out.zero, 0);
+  assert.equal(out.flag, false);
+  assert.equal(out.nil, null);
+  assert.equal("undef" in out, true);
+  assert.equal(out.undef, undefined);
+  assert.equal(out.nested, nested);
+  assert.equal(out.arr, arr);
+  assert.equal(out.d, d);
+  // input not mutated
+  assert.equal(typeof (input as any).cancelCheck, "function");
+  // the stripped result must actually be structured-cloneable (the real failure mode)
+  assert.doesNotThrow(() => structuredClone(out));
+});
+
+// ── Fix 4 regression: a job dispatched with a FUNCTION field in opts (abortCheck)
+// must START. Before the fix the init send threw "could not be cloned", the throw
+// was swallowed, and the child never received init → startup timeout. Reaching the
+// fixture's return at all proves init crossed the IPC boundary.
+test("Fix 4: a function field in opts does NOT stop the child starting", async () => {
+  process.env.FIXTURE_MODE = "fn-field-start";
+  const r: any = await inCtx(() => runPipelineIsolated(mkOpts({ abortCheck: () => false })));
+  assert.equal(r.success, true, `child started and returned success (got ${JSON.stringify(r)})`);
+  assert.notEqual(r.pid, process.pid, "ran in a forked child, not the parent");
+  // init opts had abortCheck stripped by the parent; job-child reconstructs it from
+  // the abort flag, so the child still sees abortCheck as a function.
+  assert.equal(r.abortCheckWasFunction, true, "child reconstructed opts.abortCheck as a function");
+  await assertNoLeaks();
+});
+
+// ── Fix 4: abort-flush through the isolated path. The parent cannot send the
+// abortCheck fn; it polls opts.abortCheck and forwards {t:"abort"} once. The child
+// sets an abort flag and reconstructs abortCheck so abort-flush runs in isolated
+// mode. Abort is DISTINCT from cancel: the job finishes with success:true (partial
+// flush), NOT "Cancelled", and h.isCancelled() stays false.
+test("Fix 4: abort is forwarded to the child and abort-flush runs (success, not cancel)", async () => {
+  process.env.FIXTURE_MODE = "abort-echo";
+  let aborted = false;
+  setTimeout(() => { aborted = true; }, 1000);
+  const t0 = Date.now();
+  const r: any = await inCtx(() => runPipelineIsolated(mkOpts({ abortCheck: () => aborted })));
+  console.log(`# abort-flush: returned after ${Date.now() - t0}ms sawAbort=${r.sawAbort} cancelledAtEnd=${r.cancelledAtEnd}`);
+  assert.equal(r.success, true, "abort flushes partial work: success, not a discard");
+  assert.notEqual(r.error, "Cancelled", "abort must not be conflated with cancel");
+  assert.equal(r.abortCheckWasFunction, true, "child reconstructed opts.abortCheck");
+  assert.equal(r.sawAbort, true, "the reconstructed abortCheck flipped true inside the child");
+  assert.equal(r.cancelledAtEnd, false, "cancel path was NOT triggered by abort");
   await sleep(100);
   await assertNoLeaks();
 });

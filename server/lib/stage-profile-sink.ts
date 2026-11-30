@@ -175,6 +175,10 @@ let flushTimer: NodeJS.Timeout | null = null;
 let flushing = false;
 let pool: import("pg").Pool | null = null;
 let shutdownHooked = false;
+let closed = false;
+// Held so closeStageProfilePool() can detach the exit listener; a late beforeExit
+// would otherwise re-open the pool via flush().
+let onExitHook: (() => void) | null = null;
 
 async function getPool(): Promise<import("pg").Pool> {
   if (pool) return pool;
@@ -192,17 +196,43 @@ async function getPool(): Promise<import("pg").Pool> {
   return pool;
 }
 
+/**
+ * Close the dedicated stage-profile pool and stop its flush timer (graceful
+ * shutdown / integration-test teardown). The flush timer is unref()'d so it never
+ * blocks exit, but the pool's idle sockets do — this ends them. Safe when no pool
+ * was opened (lazy) and safe to call repeatedly.
+ */
+export async function closeStageProfilePool(): Promise<void> {
+  // Set closed FIRST so a flush racing with teardown no-ops instead of re-opening
+  // the pool (the re-open kept idle sockets alive ~30s past the suite).
+  closed = true;
+  if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+  if (onExitHook) {
+    process.removeListener("SIGTERM", onExitHook);
+    process.removeListener("SIGINT", onExitHook);
+    process.removeListener("beforeExit", onExitHook);
+    onExitHook = null;
+  }
+  shutdownHooked = false;
+  const p = pool;
+  pool = null;
+  if (!p) return;
+  try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("stage_profile"); } catch { /* diagnostics optional */ }
+  try { await p.end(); } catch { /* already ended */ }
+}
+
 function ensureFlusher(): void {
+  if (closed) return; // after teardown, never re-arm the timer or re-hook exit
   if (!flushTimer) {
     flushTimer = setInterval(() => { void flush(); }, FLUSH_INTERVAL_MS);
     if (typeof flushTimer.unref === "function") flushTimer.unref();
   }
   if (!shutdownHooked) {
     shutdownHooked = true;
-    const onExit = () => { void flush(); };
-    process.once("SIGTERM", onExit);
-    process.once("SIGINT", onExit);
-    process.once("beforeExit", onExit);
+    onExitHook = () => { void flush(); };
+    process.once("SIGTERM", onExitHook);
+    process.once("SIGINT", onExitHook);
+    process.once("beforeExit", onExitHook);
   }
 }
 
@@ -225,6 +255,7 @@ export function ingestStageProfileRowFromChild(row: unknown): void {
 }
 
 async function flush(): Promise<void> {
+  if (closed) return; // never re-open the pool once teardown has started
   if (flushing || buffer.length === 0) return;
   flushing = true;
   const batch = buffer.splice(0, FLUSH_MAX_ROWS);

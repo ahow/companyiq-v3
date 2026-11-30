@@ -394,6 +394,19 @@ async function getPool(): Promise<import("pg").Pool> {
 }
 
 /**
+ * Close the dedicated run-manifest pool (graceful shutdown / integration-test
+ * teardown) so its idle sockets stop keeping the event loop alive. Safe when no
+ * pool was opened (lazy) and safe to call repeatedly.
+ */
+export async function closeRunManifestPool(): Promise<void> {
+  const p = pool;
+  pool = null;
+  if (!p) return;
+  try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("run_manifest"); } catch { /* diagnostics optional */ }
+  try { await p.end(); } catch { /* already ended */ }
+}
+
+/**
  * Persist a manifest to run_manifests. Never throws, honours the kill-switch, and
  * swallows all failures (telemetry must never disturb the pipeline). Returns the
  * manifestHash on a successful enqueue of the write, else null.

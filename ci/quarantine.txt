@@ -6,6 +6,5 @@
 # Triage env: Postgres + Redis services, schema pushed, AI_PROVIDER_MODE=mock.
 server/lib/batch-resilience-policy.test.ts
 server/lib/eligibility-flags.test.ts
-server/lib/job-isolation.integration.test.ts
 server/lib/r6-discovery.test.ts
 server/lib/stage-instrumentation.test.ts
