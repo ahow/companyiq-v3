@@ -4460,7 +4460,7 @@ export async function analyzeCompanyMeasures(opts: {
     return {
       totalScore: partialMet,
       scorePercentage: partialScorePercentage,
-      summary: `Analysis aborted by operator before completion — partial result with ${allResults.length} of ${measures.length} measures scored.`,
+      summary: `Analysis stopped before completion (operator abort or pipeline deadline) — partial result with ${allResults.length} of ${measures.length} measures scored.`,
       answeredCount: partialAnswered.length,
       abstainedCount: partialAbstained.length,
       measuresTotal: measures.length,

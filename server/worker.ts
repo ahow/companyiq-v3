@@ -16,6 +16,7 @@ import * as storage from "./storage.js";
 import crypto from "crypto";
 import { isBatchCancelled, isBatchCancelledCached, markBatchCancelled, forgetBatchCancellation, isJobAbortedCached, forgetJobAbort } from "./cancellation.js";
 import { detectScoreAnomalies } from "./lib/anomaly-detection.js";
+import { resolveDeadlines, assertDeadlineOrdering, describeDeadlines } from "./lib/deadlines.js";
 import { routeFailedBatch } from "./lib/batch-completion-route.js";
 import { startReconciler, stopReconciler } from "./reconciler.js";
 import { markBatchCompleteness } from "./lib/completeness-marker.js";
@@ -94,7 +95,17 @@ const RESOURCE_POOLS = resolveResourcePools({ cfg: loadCapacityConfig() });
 const EFFECTIVE_CONCURRENCY = RESOURCE_POOLS.separated
   ? RESOURCE_POOLS.pools.analysis
   : RESOURCE_POOLS.sharedSlots;
-const JOB_TIMEOUT = parseInt(process.env.JOB_TIMEOUT_MS || "600000", 10); // 10 min default
+// P0.3 (timeout inversion): the per-job watchdog is DERIVED from the pipeline
+// deadline (+ margin) in deadlines.ts so it can never again be configured BELOW
+// the pipeline deadline (prod batch 2780: watchdog 55m < pipeline 75m → every
+// heavy job hard-killed before its partial-save could run). resolveDeadlines
+// clamps a too-low explicit JOB_TIMEOUT_MS UP (with a warning) and
+// assertDeadlineOrdering fails fast if the ordering is ever inverted.
+const DEADLINES = resolveDeadlines();
+for (const w of DEADLINES.warnings) console.error(`[deadlines] ${w}`);
+assertDeadlineOrdering(DEADLINES);
+console.log(`[deadlines] resolved: ${describeDeadlines(DEADLINES)}`);
+const JOB_TIMEOUT = DEADLINES.jobWatchdogMs; // = pipeline hard backstop + watchdog margin
 // Job-lifecycle F1: paired longer watchdog budget for a failed-company re-run
 // (rerunBoost). A re-run uses the boosted scoring token budget, so a company's
 // analysis can legitimately take longer — the watchdog must not guillotine it at

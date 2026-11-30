@@ -35,6 +35,7 @@ import { ProviderScoringError } from "./credit-breaker.js";
 import { PG_PARENT_RESERVE } from "../db.js";
 import type { PermitKind } from "./isolation-ipc.js";
 import { resolvePipelineTimeBudgetPolicy, resolveEffectiveBudget } from "./pipeline-time-budget.js";
+import { resolveDeadlines } from "./deadlines.js";
 
 export function isolationEnabled(): boolean {
   return process.env.WORKER_ISOLATION_ENABLED === "true";
@@ -207,7 +208,14 @@ export const __startupGateTesting = {
  * the parent's guillotine is unchanged regardless of policy.
  */
 export function pipelineTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  const legacy = parseInt(env.PIPELINE_TIMEOUT_MS || "540000", 10);
+  // P0.3: the parent's hard kill timer is the pipeline HARD backstop from the single
+  // source of truth (deadlines.ts). When PIPELINE_TIMEOUT_MS is set it is echoed
+  // exactly (hard backstop == that value), so existing isolation tests are
+  // unchanged; when unset it derives the prod-sized 73-min default instead of the
+  // legacy 9-min one, matching the in-process pipeline. The child's OWN internal
+  // soft deadline (inside runAnalysisPipeline) still fires first and flushes partial
+  // scores before this parent kill.
+  const legacy = resolveDeadlines(env).pipelineHardTimeoutMs;
   if (resolvePipelineTimeBudgetPolicy() === "wallclock") return legacy;
   return resolveEffectiveBudget({ env, totalBudgetMs: legacy }).totalBudgetMs;
 }
