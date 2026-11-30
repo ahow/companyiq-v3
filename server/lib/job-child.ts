@@ -10,6 +10,15 @@ import { runWithLlmContext } from "./llm-usage.js";
 import { sendToParent, onDescendantGroup } from "./isolation-ipc.js";
 import { Worker } from "node:worker_threads";
 
+// Always-emitted child-startup marker. The happy path through the isolated job
+// child was previously SILENT — every other [WORKER-ISOLATION] line is an error
+// path — so the isolated execution path could not be proven directly from logs.
+// This single greppable line (emitted on module load, before any work) carries
+// the pid and the CIQ_PROCESS_ROLE the parent injected at fork time, so a log
+// grep for `[WORKER-ISOLATION] job-child started` directly confirms the child
+// ran. Minimal and side-effect-free: no control-flow / env / pool changes.
+console.log(`[WORKER-ISOLATION] job-child started pid=${process.pid} role=${process.env.CIQ_PROCESS_ROLE ?? "job-child"}`);
+
 let cancelFlag = false;
 // Abort-flush flag (DISTINCT from cancelFlag): set from the parent's {t:"abort"}
 // message (or the `aborted` flag on init). The in-child pipeline's reconstructed
