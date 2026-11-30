@@ -2895,6 +2895,26 @@ async function runFetchPhase(opts: {
   return { fetchedCount: totalFetched, totalAccepted: totalFetched, issuerProfile: discoveryResult.issuerProfile, corpusReadiness };
 }
 
+/**
+ * Finalize invariant (completed-analysis-job-with-no-stored-result fix).
+ *
+ * A genuinely scored run ALWAYS produces at least one per-measure score row —
+ * even an evidence-backed 0% company yields a full set of "No"-verdict rows. So
+ * an EMPTY score set at the persist/finalize step on the normal completion path
+ * means the scoring pass produced nothing to store. Finalising it anyway is the
+ * production bug this guards: the framework-scoped `replaceMeasureScoresFenced`
+ * deletes any prior result for the (company, framework) and inserts nothing,
+ * then the run is marked `completed` and the worker records the job `completed`
+ * — a terminal success carrying zero stored scores (and the previous good
+ * result wiped). The operator abort-flush path is EXEMPT: it is a deliberate
+ * partial-finalisation that persists whatever partial scores exist.
+ *
+ * @returns true iff finalisation must be REFUSED (scored run with no rows).
+ */
+export function shouldRefuseEmptyFinalize(scoreRowCount: number, aborted: boolean): boolean {
+  return scoreRowCount === 0 && !aborted;
+}
+
 // ─── Phase 2: Analyze Documents (Framework-Specific) ────────────────────────
 
 async function runAnalyzePhase(opts: {
@@ -4084,6 +4104,33 @@ async function runAnalyzePhase(opts: {
 
   setDiagStage("score-write");
   console.log(`[DIAG][score-write] company=${companyId} rows=${scoreRows.length} ${diagTags()}`);
+
+  // ─── Finalize invariant: no COMPLETED job without a persisted result ─────────
+  // A genuinely scored run ALWAYS yields ≥1 per-measure row: even an
+  // evidence-backed 0% company produces a full set of "No"-verdict rows (that is
+  // the whole point of the valid-zero handling above). An EMPTY scoreRows set on
+  // THIS (normal, non-aborted) completion path therefore means the scoring pass
+  // produced nothing to persist — and continuing would silently create the
+  // "completed analysis job with no stored result" bug seen in prod (seed:
+  // MICHELIN / company 145, cancelled batch 2763, framework 26): the fenced
+  // replace below is framework-scoped, so `replaceMeasureScoresFenced(…, [])`
+  // DELETEs any prior result for this (company, framework) and inserts nothing
+  // yet returns `true`, after which the code falls through to mark the company
+  // 'completed' and the worker calls completeJob — a terminal success carrying
+  // zero stored scores, which also wipes the previous good result.
+  //
+  // Refuse to finalize: write NOTHING (no destructive empty replace, prior
+  // result preserved) and return null, which runAnalysisPipeline maps to a
+  // non-success ("Analysis produced no results", failureType 'scoring_error').
+  // The job is then retried/failed by the worker — never recorded 'completed'
+  // with no result. The abort-flush path (analysis.aborted) is intentionally
+  // excluded: it is a deliberate operator partial-finalisation with its own
+  // semantics and persists whatever partial scores exist just below.
+  if (shouldRefuseEmptyFinalize(scoreRows.length, analysis.aborted === true)) {
+    console.error(`[${companyName}] FINALIZE GUARD: scoring produced 0 measure rows — refusing to persist an empty result or mark completed (company=${companyId}, fw=${framework.id}, batch=${batchId ?? "none"}). Job will fail/retry instead of completing with no stored result.`);
+    return null;
+  }
+
   if (scoreOwnership) {
     const persisted = await storage.replaceMeasureScoresFenced(scoreOwnership, companyId, framework.id, scoreRows);
     if (!persisted) {
