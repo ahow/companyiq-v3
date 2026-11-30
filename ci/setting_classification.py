@@ -60,6 +60,7 @@ import re
 
 SCORING_RETRIEVAL = "scoring_retrieval"
 OPERATIONAL = "operational"
+CAPACITY = "capacity"
 
 # ── FORCED SCORING/RETRIEVAL ─────────────────────────────────────────────────
 # These families change WHICH evidence is gathered or WHICH provider responds, so
@@ -102,6 +103,31 @@ def is_forced_scoring(name):
     if any(rx.search(name) for rx in _FORCED_SCORING_REGEXES):
         return True
     return False
+
+
+# ── CAPACITY (APPROVAL-REQUIRED) ─────────────────────────────────────────────
+# Throughput/concurrency knobs that LOOK like pure infra but are NOT verdict-
+# neutral while fixed per-job deadlines exist: under high concurrency, heavy jobs
+# can be killed at the watchdog/pipeline deadline before they produce or persist a
+# score, so raising/lowering concurrency changes WHICH verdicts get produced
+# (observed in batch 2780). They are therefore gated exactly like
+# scoring_retrieval — a NEW capacity read (or a key newly landing in this set)
+# must trip stop-and-ask and may NOT be baselined autonomously. They are their own
+# class (not folded into scoring_retrieval) so the reason they need approval —
+# capacity-vs-deadline interaction, not scoring methodology — stays explicit and
+# reviewable. A capacity key may NEVER also sit on the operational allowlist
+# (guarded at import — see _assert_allowlist_clean).
+_CAPACITY_SET = {
+    "WORKER_CONCURRENCY": "parallel jobs per worker; under fixed job deadlines, higher concurrency starves heavy jobs so they are watchdog-killed before scoring",
+    "MAX_CONCURRENT_BROWSER": "parallel headless-browser contexts; contention slows evidence fetch, so jobs can hit the pipeline deadline with fewer documents retrieved",
+    "LLM_MAX_CONCURRENCY": "parallel LLM calls; saturation queues scoring/measure calls, pushing jobs past the deadline before verdicts are emitted",
+    "MEASURE_CONCURRENCY": "measures scored in parallel per company; higher fan-out under a fixed deadline can leave later measures unscored at the watchdog kill",
+}
+
+
+def is_capacity(name):
+    """True if NAME is an approval-required capacity (throughput) knob."""
+    return bool(name) and name in _CAPACITY_SET
 
 
 # ── EXPLICIT OPERATIONAL ALLOWLIST ───────────────────────────────────────────
@@ -147,7 +173,8 @@ _OPERATIONAL_ALLOWLIST = {
     "CIQ_ISOLATED_CHILD": "marks a forked isolated child process",
     "CIQ_PROCESS_ROLE": "process role (worker-parent vs job-child)",
     "RUN_WORKER": "launch the in-process worker on/off",
-    "WORKER_CONCURRENCY": "worker throughput (parallel jobs), results independent",
+    # WORKER_CONCURRENCY intentionally omitted — approval-required `capacity`
+    # (see _CAPACITY_SET): parallel jobs interact with fixed job deadlines.
     "WORKER_ISOLATION_CHILD_NICE": "child process nice level",
     "WORKER_ISOLATION_ENABLED": "run jobs in isolated child processes on/off",
     "WORKER_ISOLATION_EXIT_GRACE_MS": "grace before SIGKILL after exit decision",
@@ -194,10 +221,11 @@ _OPERATIONAL_ALLOWLIST = {
     "BROWSER_LAUNCH_COOLDOWN_MS": "cooldown between browser launch attempts",
 
     # ── compute/orchestration concurrency (throughput; per-item results independent) ──
-    "LLM_MAX_CONCURRENCY": "max parallel LLM calls (throughput)",
-    "MAX_CONCURRENT_BROWSER": "max parallel browser contexts (throughput)",
+    # NB: WORKER_CONCURRENCY, MAX_CONCURRENT_BROWSER, LLM_MAX_CONCURRENCY and
+    # MEASURE_CONCURRENCY are NOT here — they are approval-required `capacity`
+    # (see _CAPACITY_SET above): under fixed per-job deadlines they can change which
+    # verdicts get produced, so they are gated like scoring_retrieval.
     "MAX_CONCURRENT_SUBPROC": "max parallel extraction subprocesses (throughput)",
-    "MEASURE_CONCURRENCY": "scores measures in parallel; verdicts independent",
 
     # ── server bind / build identity / runtime env ──
     "NODE_ENV": "runtime environment flag",
@@ -222,18 +250,26 @@ _OPERATIONAL_ALLOWLIST = {
 
 
 def _assert_allowlist_clean():
-    """Fail loudly if any operational allowlist entry is in a forced-scoring family.
+    """Fail loudly if an operational allowlist entry is ALSO approval-required.
 
-    This is the regression guard the task requires: it makes it impossible to
-    silently move a DISCOVERY_/FETCH_/SEARCH_/RETRIEVAL_/SCORING_/CASCADE_/
-    BROWSER_PDF_ / *_API_KEY / job+pipeline-timeout setting into the operational
-    bucket by adding it to the allowlist.
+    Two regression guards the task requires, both making it impossible to
+    silently demote an approval-required setting to the autonomously-baselineable
+    operational bucket by adding it to the allowlist:
+      - forced-scoring families (DISCOVERY_/FETCH_/SEARCH_/RETRIEVAL_/SCORING_/
+        CASCADE_/BROWSER_PDF_ / *_API_KEY / job+pipeline-timeout);
+      - capacity (throughput) knobs in _CAPACITY_SET.
     """
-    bad = sorted(k for k in _OPERATIONAL_ALLOWLIST if is_forced_scoring(k))
-    if bad:
+    bad_forced = sorted(k for k in _OPERATIONAL_ALLOWLIST if is_forced_scoring(k))
+    if bad_forced:
         raise ValueError(
             "operational allowlist contains forced-scoring setting(s) "
-            "(these families must stay scoring_retrieval): " + ", ".join(bad)
+            "(these families must stay scoring_retrieval): " + ", ".join(bad_forced)
+        )
+    bad_capacity = sorted(k for k in _OPERATIONAL_ALLOWLIST if k in _CAPACITY_SET)
+    if bad_capacity:
+        raise ValueError(
+            "operational allowlist contains capacity setting(s) "
+            "(these are approval-required, not operational): " + ", ".join(bad_capacity)
         )
 
 
@@ -243,9 +279,10 @@ _assert_allowlist_clean()
 def classify_name(name):
     """Classify a bare ENV var / setting name.
 
-      1. forced-scoring family   -> scoring_retrieval (always)
-      2. on operational allowlist -> operational
-      3. otherwise                -> scoring_retrieval (strict default)
+      1. forced-scoring family    -> scoring_retrieval (always)
+      2. capacity set             -> capacity (approval-required)
+      3. on operational allowlist -> operational
+      4. otherwise                -> scoring_retrieval (strict default)
 
     Used for `tail` entries and for any read NOT in the curated core-ws/core-sff
     sets (i.e. every genuinely new read).
@@ -254,6 +291,8 @@ def classify_name(name):
         return SCORING_RETRIEVAL
     if is_forced_scoring(name):
         return SCORING_RETRIEVAL
+    if is_capacity(name):
+        return CAPACITY
     if name in _OPERATIONAL_ALLOWLIST:
         return OPERATIONAL
     return SCORING_RETRIEVAL
@@ -261,9 +300,14 @@ def classify_name(name):
 
 def operational_reason(name):
     """Return the allowlist reason NAME is operational, or None if it is not."""
-    if not name or is_forced_scoring(name):
+    if not name or is_forced_scoring(name) or is_capacity(name):
         return None
     return _OPERATIONAL_ALLOWLIST.get(name)
+
+
+def capacity_reason(name):
+    """Return the reason NAME is an approval-required capacity knob, or None."""
+    return _CAPACITY_SET.get(name) if name else None
 
 
 def classify_entry(klass, env, id_):

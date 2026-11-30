@@ -85,7 +85,7 @@ if HERE not in sys.path:
 # Shared classification rule — the SAME module ci/gen-profile-registry.py uses to
 # stamp each registry entry's `category`, so the registry and this gate can never
 # disagree about what is operational vs scoring/retrieval.
-from setting_classification import classify_name, SCORING_RETRIEVAL, OPERATIONAL  # noqa: E402
+from setting_classification import classify_name, SCORING_RETRIEVAL, OPERATIONAL, CAPACITY  # noqa: E402
 
 DEFAULT_ROOT = os.path.dirname(HERE)
 DEFAULT_BASELINE = os.path.join(HERE, "profile-read-baseline.txt")
@@ -268,7 +268,7 @@ def load_registry_categories(path):
 
 
 def signature_category(sig, env_cat, ws_cat):
-    """Bucket a `relpath\\ttoken` signature into scoring_retrieval | operational.
+    """Bucket a `relpath\\ttoken` signature into scoring_retrieval | operational | capacity.
 
       settings.<key>        -> registry ws category, else scoring_retrieval (strict:
                                per-workspace settings are the scoring/retrieval knobs)
@@ -336,6 +336,7 @@ def main(argv):
     env_cat, ws_cat = load_registry_categories(registry_file)
     new_scoring = [s for s in new if signature_category(s, env_cat, ws_cat) == SCORING_RETRIEVAL]
     new_operational = [s for s in new if signature_category(s, env_cat, ws_cat) == OPERATIONAL]
+    new_capacity = [s for s in new if signature_category(s, env_cat, ws_cat) == CAPACITY]
 
     # Operational-only new reads are STILL tracked/reported (nothing silently
     # ignored) but are allowed AUTONOMOUSLY — no maintainer stop-and-ask. The
@@ -348,6 +349,23 @@ def main(argv):
             print("  + " + s.replace("\t", "  "))
         print("These are tracked, not ignored: update the baseline to lock them in")
         print("with  python3 ci/count-profile-reads.py --write-baseline")
+
+    # A NEW CAPACITY read is approval-required EXACTLY like scoring_retrieval:
+    # concurrency/throughput knobs are not verdict-neutral while fixed per-job
+    # deadlines exist (batch 2780), so a new one — or a key newly landing in the
+    # capacity set — must STOP-AND-ASK and may NOT be baselined autonomously.
+    if new_capacity:
+        print("::error::new CAPACITY profile-read signature(s) not in the baseline:")
+        for s in new_capacity:
+            print("  + " + s.replace("\t", "  "))
+        print("A capacity/concurrency setting read was added outside the ScoringProfile loader.")
+        print("Concurrency is NOT verdict-neutral while fixed per-job deadlines exist: under")
+        print("high concurrency heavy jobs can be watchdog-killed before producing/saving a")
+        print("score, so this can change WHICH verdicts are produced. Migrate it to")
+        print("resolveProfile(...). If intentional, the baseline must change — a capacity")
+        print("baseline change is STOP-AND-ASK: list it in the PR description for explicit")
+        print("maintainer approval (do NOT raise it autonomously).")
+        return 1
 
     # A NEW SCORING/RETRIEVAL read can move a verdict -> STOP-AND-ASK as before.
     if new_scoring:
@@ -368,7 +386,7 @@ def main(argv):
 
     if new_operational:
         print("profile-read ratchet: PASS (only new reads are OPERATIONAL — "
-              "autonomously allowed; no new scoring/retrieval reads)")
+              "autonomously allowed; no new scoring/retrieval or capacity reads)")
     else:
         print("profile-read ratchet: PASS (current signature set is a subset of the baseline)")
     return 0

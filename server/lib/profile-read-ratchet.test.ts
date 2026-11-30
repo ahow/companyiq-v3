@@ -274,3 +274,64 @@ test("FAILS (stop-and-ask) when a NEW FETCH_X_TIMEOUT_MS read is added", () => {
   assert.match(out, /SCORING\/RETRIEVAL/);
   assert.match(out, /maintainer approval/);
 });
+
+// ── CAPACITY (approval-required) ─────────────────────────────────────────────
+// The four concurrency knobs WORKER_CONCURRENCY / MAX_CONCURRENT_BROWSER /
+// LLM_MAX_CONCURRENCY / MEASURE_CONCURRENCY were moved OFF the operational
+// allowlist into a new `capacity` class (batch 2780: concurrency is not
+// verdict-neutral while fixed per-job deadlines exist). They must now be gated
+// exactly like scoring_retrieval — a NEW capacity read trips stop-and-ask and is
+// NOT autonomously baselineable the way operational reads are.
+
+test("FAILS (stop-and-ask) when a NEW capacity (concurrency) read is added", () => {
+  // MEASURE_CONCURRENCY is a real registry key now classified `capacity`. A new
+  // read of it (absent from the baseline) must TRIP the gate with capacity
+  // messaging + a demand for maintainer approval — mirroring the FETCH_ scoring
+  // case, but proving the distinct capacity branch. The gate resolves its
+  // category from the real repo registry (default --registry), where the four
+  // concurrency keys now carry category "capacity".
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const c = process.env.MEASURE_CONCURRENCY;\n" },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /MEASURE_CONCURRENCY/);
+  assert.match(out, /CAPACITY/);
+  assert.match(out, /maintainer approval/);
+  // A capacity read must NOT be reported as autonomously-allowed operational.
+  assert.doesNotMatch(out, /NEW OPERATIONAL/);
+});
+
+test("a capacity read is NOT autonomously baselineable (unlike operational)", () => {
+  // Contrast with the operational pass-through tests above: a new operational
+  // read exits 0 ("NEW OPERATIONAL ... allowed autonomously"); a new capacity
+  // read must exit non-zero. WORKER_CONCURRENCY is one of the four capacity keys.
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const w = process.env.WORKER_CONCURRENCY;\n" },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.notEqual(status, 0, out);
+  assert.match(out, /WORKER_CONCURRENCY/);
+  assert.match(out, /CAPACITY/);
+});
+
+test("the four concurrency keys classify as `capacity` (not operational)", () => {
+  // Assert the classifier itself: the four moved keys resolve to `capacity`,
+  // while a sibling concurrency knob kept as infra (MAX_CONCURRENT_SUBPROC —
+  // subprocess fan-out, no verdict interaction) stays `operational`.
+  const CI_DIR = join(REPO_ROOT, "ci");
+  const py =
+    "import sys; sys.path.insert(0, r'" + CI_DIR + "'); " +
+    "import setting_classification as sc; " +
+    "print(sc.classify_name('WORKER_CONCURRENCY'), sc.classify_name('MAX_CONCURRENT_BROWSER'), " +
+    "sc.classify_name('LLM_MAX_CONCURRENCY'), sc.classify_name('MEASURE_CONCURRENCY'), " +
+    "sc.classify_name('MAX_CONCURRENT_SUBPROC'))";
+  const res = spawnSync("python3", ["-c", py], { encoding: "utf8" });
+  assert.equal(res.status, 0, (res.stdout || "") + (res.stderr || ""));
+  assert.equal(
+    (res.stdout || "").trim(),
+    "capacity capacity capacity capacity operational",
+  );
+});

@@ -13,7 +13,9 @@ trips stop-and-ask.
 The forced-scoring families (`DISCOVERY_` / `FETCH_` / `SEARCH_` / `RETRIEVAL_`
 / `SCORING_` / `CASCADE_` / `BROWSER_PDF_` prefixes, the `_API_KEY` suffix, and
 job/pipeline `*_TIMEOUT_MS`/`*_BUDGET_MS`) can NEVER appear here — an import
-guard fails the build if one does.
+guard fails the build if one does. The **capacity** (concurrency/throughput)
+knobs are a separate approval-required class — see `ci/capacity-settings.md` —
+and are likewise barred from this allowlist by the same import guard.
 
 | # | setting | klass | reason it cannot move a verdict |
 | - | ------- | ----- | ------------------------------- |
@@ -51,55 +53,51 @@ guard fails the build if one does.
 | 32 | `INT_HOLD_MS` | tail | trial-railway driver hold delay |
 | 33 | `INT_TIMEOUT_MS` | tail | trial-railway driver timeout |
 | 34 | `JOB_HEARTBEAT_MS` | tail | job heartbeat interval (liveness, not a run deadline) |
-| 35 | `LLM_MAX_CONCURRENCY` | tail | max parallel LLM calls (throughput) |
-| 36 | `LLM_USAGE_BUFFER_MAX` | tail | llm-usage write buffer size |
-| 37 | `LLM_USAGE_FLUSH_MS` | tail | llm-usage flush interval |
-| 38 | `LLM_USAGE_FLUSH_ROWS` | tail | llm-usage flush batch size |
-| 39 | `LLM_USAGE_LOGGING_ENABLED` | tail | llm-usage logging on/off |
-| 40 | `MAX_CONCURRENT_BROWSER` | tail | max parallel browser contexts (throughput) |
-| 41 | `MAX_CONCURRENT_SUBPROC` | tail | max parallel extraction subprocesses (throughput) |
-| 42 | `MEASURE_CONCURRENCY` | tail | scores measures in parallel; verdicts independent |
-| 43 | `NODE_ENV` | tail | runtime environment flag |
-| 44 | `OFFPEAK_GATE_ENABLED` | tail | off-peak scheduling gate on/off |
-| 45 | `OWNERSHIP_WATCH_MS` | tail | job-ownership watchdog interval |
-| 46 | `PAID_CALL_ATTRIBUTION_ENABLED` | tail | paid-call attribution logging on/off |
-| 47 | `PAID_CALL_BUFFER_MAX` | tail | paid-call write buffer size |
-| 48 | `PAID_CALL_FLUSH_MS` | tail | paid-call flush interval |
-| 49 | `PAID_CALL_FLUSH_ROWS` | tail | paid-call flush batch size |
-| 50 | `PG_CONNECTION_TIMEOUT_MS` | tail | postgres connection-acquire timeout |
-| 51 | `PG_PAID_CALL_POOL_MAX` | tail | pool size for the paid-call logging db |
-| 52 | `PG_POOL_MAX` | tail | postgres connection pool size |
-| 53 | `PG_QUERY_RETRIES` | tail | db query retry budget (transport reliability) |
-| 54 | `PG_RUN_MANIFEST_POOL_MAX` | tail | pool size for the run-manifest db |
-| 55 | `PG_STAGE_PROFILE_POOL_MAX` | tail | pool size for the stage-profile sink db |
-| 56 | `PG_USAGE_POOL_MAX` | tail | pool size for the llm-usage logging db |
-| 57 | `PORT` | tail | http server bind port |
-| 58 | `PROFILE_CONCURRENCY` | tail | worker-blocking profile script concurrency |
-| 59 | `RECONCILE_INTERVAL_MS` | tail | reconciler sweep interval |
-| 60 | `REPRO_CONCURRENCY` | tail | browser-lifetime repro script concurrency |
-| 61 | `REPRO_HOLD_MS` | tail | browser-lifetime repro script hold delay |
-| 62 | `RUN_WORKER` | tail | launch the in-process worker on/off |
-| 63 | `SINK_DRAIN_DEADLINE_MS` | tail | sink drain deadline on shutdown |
-| 64 | `SINK_POOL_END_CAP_MS` | tail | sink pool end-of-run cap |
-| 65 | `SOURCE_SHA` | tail | build identity |
-| 66 | `STAGE_PROFILE_BUFFER_MAX` | tail | stage-profile write buffer size |
-| 67 | `STAGE_PROFILE_FLUSH_MS` | tail | stage-profile flush interval |
-| 68 | `STAGE_PROFILE_FLUSH_ROWS` | tail | stage-profile flush batch size |
-| 69 | `STAGE_PROFILE_PERSIST_ENABLED` | tail | stage-profile persistence on/off |
-| 70 | `TV_CONCURRENCY` | tail | third-vote benchmark script concurrency |
-| 71 | `WORKER_CONCURRENCY` | tail | worker throughput (parallel jobs), results independent |
-| 72 | `WORKER_ISOLATION_CHILD_NICE` | tail | child process nice level |
-| 73 | `WORKER_ISOLATION_ENABLED` | tail | run jobs in isolated child processes on/off |
-| 74 | `WORKER_ISOLATION_EXIT_GRACE_MS` | tail | grace before SIGKILL after exit decision |
-| 75 | `WORKER_ISOLATION_KILL_GRACE_MS` | tail | grace between SIGTERM and SIGKILL |
-| 76 | `WORKER_ISOLATION_PARENT_PG_RESERVE` | tail | pg connections reserved for the parent |
-| 77 | `WORKER_ISOLATION_PARENT_POLL_MS` | tail | parent-death watchdog poll interval |
-| 78 | `WORKER_ISOLATION_QUARANTINE_POLL_MS` | tail | quarantine reap poll interval |
-| 79 | `WORKER_ISOLATION_REAP_WINDOW_MS` | tail | descendant-reap window |
-| 80 | `WORKER_ISOLATION_STARTUP_TIMEOUT_MS` | tail | child warm-up (module load) timeout |
-| 81 | `WORKER_LOCK_DURATION_MS` | tail | job lock lease duration |
-| 82 | `WORKER_MAX_STALLED_COUNT` | tail | max stalled re-processing count |
-| 83 | `WORKER_RUN_CLEANUP` | tail | run worker cleanup pass on/off |
-| 84 | `WORKER_STALLED_INTERVAL_MS` | tail | stalled-job check interval |
+| 35 | `LLM_USAGE_BUFFER_MAX` | tail | llm-usage write buffer size |
+| 36 | `LLM_USAGE_FLUSH_MS` | tail | llm-usage flush interval |
+| 37 | `LLM_USAGE_FLUSH_ROWS` | tail | llm-usage flush batch size |
+| 38 | `LLM_USAGE_LOGGING_ENABLED` | tail | llm-usage logging on/off |
+| 39 | `MAX_CONCURRENT_SUBPROC` | tail | max parallel extraction subprocesses (throughput) |
+| 40 | `NODE_ENV` | tail | runtime environment flag |
+| 41 | `OFFPEAK_GATE_ENABLED` | tail | off-peak scheduling gate on/off |
+| 42 | `OWNERSHIP_WATCH_MS` | tail | job-ownership watchdog interval |
+| 43 | `PAID_CALL_ATTRIBUTION_ENABLED` | tail | paid-call attribution logging on/off |
+| 44 | `PAID_CALL_BUFFER_MAX` | tail | paid-call write buffer size |
+| 45 | `PAID_CALL_FLUSH_MS` | tail | paid-call flush interval |
+| 46 | `PAID_CALL_FLUSH_ROWS` | tail | paid-call flush batch size |
+| 47 | `PG_CONNECTION_TIMEOUT_MS` | tail | postgres connection-acquire timeout |
+| 48 | `PG_PAID_CALL_POOL_MAX` | tail | pool size for the paid-call logging db |
+| 49 | `PG_POOL_MAX` | tail | postgres connection pool size |
+| 50 | `PG_QUERY_RETRIES` | tail | db query retry budget (transport reliability) |
+| 51 | `PG_RUN_MANIFEST_POOL_MAX` | tail | pool size for the run-manifest db |
+| 52 | `PG_STAGE_PROFILE_POOL_MAX` | tail | pool size for the stage-profile sink db |
+| 53 | `PG_USAGE_POOL_MAX` | tail | pool size for the llm-usage logging db |
+| 54 | `PORT` | tail | http server bind port |
+| 55 | `PROFILE_CONCURRENCY` | tail | worker-blocking profile script concurrency |
+| 56 | `RECONCILE_INTERVAL_MS` | tail | reconciler sweep interval |
+| 57 | `REPRO_CONCURRENCY` | tail | browser-lifetime repro script concurrency |
+| 58 | `REPRO_HOLD_MS` | tail | browser-lifetime repro script hold delay |
+| 59 | `RUN_WORKER` | tail | launch the in-process worker on/off |
+| 60 | `SINK_DRAIN_DEADLINE_MS` | tail | sink drain deadline on shutdown |
+| 61 | `SINK_POOL_END_CAP_MS` | tail | sink pool end-of-run cap |
+| 62 | `SOURCE_SHA` | tail | build identity |
+| 63 | `STAGE_PROFILE_BUFFER_MAX` | tail | stage-profile write buffer size |
+| 64 | `STAGE_PROFILE_FLUSH_MS` | tail | stage-profile flush interval |
+| 65 | `STAGE_PROFILE_FLUSH_ROWS` | tail | stage-profile flush batch size |
+| 66 | `STAGE_PROFILE_PERSIST_ENABLED` | tail | stage-profile persistence on/off |
+| 67 | `TV_CONCURRENCY` | tail | third-vote benchmark script concurrency |
+| 68 | `WORKER_ISOLATION_CHILD_NICE` | tail | child process nice level |
+| 69 | `WORKER_ISOLATION_ENABLED` | tail | run jobs in isolated child processes on/off |
+| 70 | `WORKER_ISOLATION_EXIT_GRACE_MS` | tail | grace before SIGKILL after exit decision |
+| 71 | `WORKER_ISOLATION_KILL_GRACE_MS` | tail | grace between SIGTERM and SIGKILL |
+| 72 | `WORKER_ISOLATION_PARENT_PG_RESERVE` | tail | pg connections reserved for the parent |
+| 73 | `WORKER_ISOLATION_PARENT_POLL_MS` | tail | parent-death watchdog poll interval |
+| 74 | `WORKER_ISOLATION_QUARANTINE_POLL_MS` | tail | quarantine reap poll interval |
+| 75 | `WORKER_ISOLATION_REAP_WINDOW_MS` | tail | descendant-reap window |
+| 76 | `WORKER_ISOLATION_STARTUP_TIMEOUT_MS` | tail | child warm-up (module load) timeout |
+| 77 | `WORKER_LOCK_DURATION_MS` | tail | job lock lease duration |
+| 78 | `WORKER_MAX_STALLED_COUNT` | tail | max stalled re-processing count |
+| 79 | `WORKER_RUN_CLEANUP` | tail | run worker cleanup pass on/off |
+| 80 | `WORKER_STALLED_INTERVAL_MS` | tail | stalled-job check interval |
 
-**Totals:** 84 operational / 429 scoring_retrieval / 513 registry entries.
+**Totals:** 80 operational / 4 capacity / 429 scoring_retrieval / 513 registry entries.
