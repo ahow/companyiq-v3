@@ -178,32 +178,38 @@ test("records a fully dynamic key once per file as process.env.<dynamic>", () =>
 //   operational (infra/runtime: timeouts, pool sizes, drains, concurrency) →
 //     tracked + reported but ALLOWED AUTONOMOUSLY (gate PASSES);
 //   scoring_retrieval (anything that can move a verdict) → STOP-AND-ASK (FAILS).
-// Fixture env names are not in the repo registry, so they fall through to
-// classify_name() — the same rule that classifies brand-new reads in real CI.
+// A new read's bucket is looked up from the real registry's `category` when the
+// name is present there, else from classify_name() (the strict allowlist rule) —
+// the same path real CI uses. Operational fixtures below use allowlisted keys
+// that resolve operational either way; scoring fixtures use names that are absent
+// from the registry AND off the allowlist, so classify_name() -> scoring_retrieval.
 
 test("PASSES autonomously when the only new read is OPERATIONAL (infra timeout)", () => {
-  // `_TIMEOUT_MS` matches an operational pattern -> operational -> autonomous pass.
-  // Same category as the sink-drain.ts settings that motivated this split.
+  // PG_CONNECTION_TIMEOUT_MS is on the reviewed operational allowlist (a db
+  // connection-acquire timeout — pure transport, cannot move a verdict) ->
+  // operational -> autonomous pass. NB: a generic `*_TIMEOUT_MS` is NO LONGER
+  // auto-operational; only allowlisted keys are.
   const { root, baseline } = fixture(
-    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const t = process.env.WIDGET_FETCH_TIMEOUT_MS;\n" },
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const t = process.env.PG_CONNECTION_TIMEOUT_MS;\n" },
     ["server/lib/a.ts\tprocess.env.KEEP"],
   );
   const { status, out } = runGate(root, baseline);
   assert.equal(status, 0, out);
   // Still tracked/reported, not silently ignored:
   assert.match(out, /NEW OPERATIONAL/);
-  assert.match(out, /WIDGET_FETCH_TIMEOUT_MS/);
+  assert.match(out, /PG_CONNECTION_TIMEOUT_MS/);
 });
 
-test("PASSES autonomously for a new operational sink-drain-style read", () => {
-  // `SINK_` + `_DEADLINE_MS` are operational patterns (the real sink-drain.ts case).
+test("PASSES autonomously for a new operational sink-drain read", () => {
+  // SINK_DRAIN_DEADLINE_MS is explicitly allowlisted (sink drain deadline on
+  // shutdown — pure plumbing, the real sink-drain.ts case) -> operational.
   const { root, baseline } = fixture(
-    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const d = process.env.SINK_FLUSH_DEADLINE_MS;\n" },
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const d = process.env.SINK_DRAIN_DEADLINE_MS;\n" },
     ["server/lib/a.ts\tprocess.env.KEEP"],
   );
   const { status, out } = runGate(root, baseline);
   assert.equal(status, 0, out);
-  assert.match(out, /SINK_FLUSH_DEADLINE_MS/);
+  assert.match(out, /SINK_DRAIN_DEADLINE_MS/);
 });
 
 test("FAILS (stop-and-ask) when a new SCORING/RETRIEVAL read is added", () => {
@@ -227,8 +233,8 @@ test("FAILS when new reads mix operational and scoring/retrieval (scoring domina
     {
       "server/lib/a.ts":
         "export const k = process.env.KEEP;\n" +
-        "export const t = process.env.CACHE_POOL_MAX;\n" +      // operational
-        "export const s = process.env.RETRIEVAL_FUDGE_FACTOR;\n", // scoring_retrieval
+        "export const t = process.env.PG_POOL_MAX;\n" +          // operational (allowlisted)
+        "export const s = process.env.RETRIEVAL_FUDGE_FACTOR;\n", // scoring_retrieval (RETRIEVAL_ forced)
     },
     ["server/lib/a.ts\tprocess.env.KEEP"],
   );
@@ -236,7 +242,7 @@ test("FAILS when new reads mix operational and scoring/retrieval (scoring domina
   assert.equal(status, 1, out);
   assert.match(out, /RETRIEVAL_FUDGE_FACTOR/);
   assert.match(out, /NEW OPERATIONAL/);          // operational one still tracked
-  assert.match(out, /CACHE_POOL_MAX/);
+  assert.match(out, /PG_POOL_MAX/);
 });
 
 test("new scoring/retrieval settings.<key> read still trips stop-and-ask", () => {
@@ -249,4 +255,22 @@ test("new scoring/retrieval settings.<key> read still trips stop-and-ask", () =>
   assert.equal(status, 1, out);
   assert.match(out, /settings\.new_scoring_thing/);
   assert.match(out, /SCORING\/RETRIEVAL/);
+});
+
+test("FAILS (stop-and-ask) when a NEW FETCH_X_TIMEOUT_MS read is added", () => {
+  // Regression guard for the allowlist reclassification: a fetch-phase timeout is
+  // verdict-affecting (it changes which evidence is gathered), so the `FETCH_`
+  // forced-scoring prefix MUST classify it scoring_retrieval and trip stop-and-ask
+  // — even though it looks like an infra `*_TIMEOUT_MS` knob. The old name-pattern
+  // heuristic wrongly let `_TIMEOUT_MS` pass as operational; this asserts it no
+  // longer can. Complements the operational-pass test above.
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const t = process.env.FETCH_WIDGET_TIMEOUT_MS;\n" },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /FETCH_WIDGET_TIMEOUT_MS/);
+  assert.match(out, /SCORING\/RETRIEVAL/);
+  assert.match(out, /maintainer approval/);
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P1.3 follow-up (1) — ScoringProfile setting CLASSIFICATION.
+"""P1.3 follow-up (2) — ScoringProfile setting CLASSIFICATION (explicit allowlist).
 
 Single source of truth that sorts every registry setting into one of two coarse
 buckets, consumed by BOTH:
@@ -11,163 +11,263 @@ TWO BUCKETS
   scoring_retrieval — anything that can change WHAT we score, HOW we score it, or
                       WHAT evidence we retrieve: scoring math / measure / weight
                       logic, model & provider selection, prompts, retrieval /
-                      search behaviour, discovery caps that change the doc set,
-                      thresholds that move verdicts. A NEW read here is a
-                      methodology change -> STOP-AND-ASK (maintainer approval).
+                      search / discovery / fetch behaviour (incl. the timeouts &
+                      budgets that decide which evidence is gathered), provider
+                      credentials & endpoints, thresholds that move verdicts. A
+                      NEW read here is a methodology change -> STOP-AND-ASK
+                      (maintainer approval).
   operational       — pure infra / runtime knobs that cannot move a verdict:
-                      timeouts, runtime budgets, pool sizes, concurrency /
-                      parallelism, drain / deadline / flush caps, buffers,
-                      diagnostics / logging / tracing, worker-job orchestration &
-                      isolation, credit-breaker guardrails, proxy / endpoint /
-                      credential plumbing, server bind / build identity. A NEW
-                      read here is tracked by the ratchet but may be baselined
-                      AUTONOMOUSLY (no maintainer stop-and-ask).
+                      db pools / connection knobs, sink drain/flush, diagnostics /
+                      logging, server bind / build identity, worker-job
+                      orchestration & isolation that does not change evidence or
+                      scoring, billing guardrails. A NEW read here is tracked by
+                      the ratchet but may be baselined AUTONOMOUSLY (no maintainer
+                      stop-and-ask).
 
 ────────────────────────────────────────────────────────────────────────────────
-MAPPING FROM THE EXISTING `klass` TAXONOMY (registry.generated.ts)
-  core-ws   -> scoring_retrieval   (ALWAYS). The per-workspace settings resolved
-              in analyzer.resolveAnalysisSettings ARE the scoring/retrieval knobs
-              (ensemble, cascade models, retrieval_v2, scoring_max_tokens, ...).
-  core-sff  -> scoring_retrieval   (ALWAYS). The scoring-fix-flags.ts flags are,
-              by construction, scoring/retrieval methodology switches — even the
-              ones whose NAME contains an infra-looking word
-              (e.g. CORPUS_READINESS_RETRY_CONCURRENCY), so klass OVERRIDES the
-              name patterns for this bucket.
-  tail      -> MIXED. Classified by the operational NAME patterns below:
-              operational iff a pattern matches, else scoring_retrieval.
+HOW A SETTING IS CLASSIFIED  (replaces the old NAME-PATTERN heuristic)
+  1. If its name matches a FORCED-SCORING pattern (see _FORCED_SCORING_* below)
+     -> scoring_retrieval, ALWAYS. These prefixes/suffixes mark families that
+     change which evidence is gathered or which provider responds, so they can
+     NEVER be operational — not even by an allowlist entry (guarded at import).
+  2. Else if it is on the EXPLICIT, hand-reviewed OPERATIONAL ALLOWLIST
+     (_OPERATIONAL_ALLOWLIST) -> operational. Every entry carries a one-line
+     reason it cannot affect a scoring verdict.
+  3. Else -> scoring_retrieval (STRICT DEFAULT). Anything not explicitly reviewed
+     as infra is treated as verdict-affecting, so a NEW unrecognised read always
+     trips stop-and-ask. Mis-classification can only ask for MORE review, never
+     less.
 
-WHY THE DEFAULT IS scoring_retrieval (STRICT):
-  A genuinely NEW read is never in the curated core-ws / core-sff sets, so the
-  gate treats it as `tail` and classifies by name. Anything that does not clearly
-  look like infra falls through to scoring_retrieval, i.e. a NEW unrecognised read
-  still trips stop-and-ask. Mis-classification therefore errs toward MORE
-  maintainer review, never less — it can never silently wave through a new
-  scoring read.
+MAPPING FROM THE EXISTING `klass` TAXONOMY (registry.generated.ts)
+  core-ws   -> scoring_retrieval ALWAYS (per-workspace analyzer knobs: ensemble,
+              cascade models, retrieval_v2, scoring_max_tokens, ...).
+  core-sff  -> scoring_retrieval ALWAYS (scoring-fix-flags.ts methodology flags).
+  tail      -> rule 1/2/3 above, by name.
+
+WHY AN ALLOWLIST (not name patterns):
+  The previous name-pattern heuristic wrongly bucketed verdict-affecting settings
+  as operational — e.g. DISCOVERY_TIMEOUT_MS / FETCH_TIMEOUT_MS / SEARCH_TIMEOUT_MS
+  / RETRIEVAL_EMBED_TIMEOUT_MS matched `_TIMEOUT_MS`, and provider *_API_KEY matched
+  `_API_KEY` — even though a timeout/budget on discovery/fetch/search/retrieval or a
+  provider credential changes which evidence is gathered (hence the verdict). An
+  explicit allowlist means a setting is operational only if a human put it there
+  with a reason; everything else defaults to scoring_retrieval.
+
+The resolved operational set is written to ci/operational-settings.md by
+ci/gen-profile-registry.py for review.
 """
 import re
-
-# ── Operational NAME patterns (matched on the ENV var name, upper-snake) ────────
-# Tuned against the real registry.generated.ts `tail` entries so that no
-# verdict-affecting knob is caught. Each entry is (compiled regex, short reason).
-_OPERATIONAL_PATTERNS = [
-    # database / connection pools
-    (r"^PG_", "postgres pool/connection infra"),
-    (r"^DATABASE_URL$", "database connection string"),
-    (r"_POOL_MAX$", "connection/worker pool size"),
-    (r"_POOL_SIZE$", "pool size"),
-    (r"_CONNECTION_TIMEOUT_MS$", "connection timeout"),
-    (r"_QUERY_RETRIES$", "db query retry budget"),
-    # concurrency / parallelism / subprocess (throughput, not verdicts)
-    (r"CONCURRENCY", "concurrency / parallelism"),
-    (r"_SUBPROC$", "subprocess parallelism"),
-    (r"^MAX_CONCURRENT_", "max concurrent workers"),
-    (r"_PARALLEL_POLICY$", "parallelism policy (bench)"),
-    # timeouts / runtime budgets / deadlines / caps / intervals (runtime only)
-    (r"_TIMEOUT_MS$", "runtime timeout"),
-    (r"_BUDGET_MS$", "runtime time budget"),
-    (r"_DEADLINE_MS$", "runtime deadline"),
-    (r"_CAP_MS$", "runtime cap"),
-    (r"_WATCH_MS$", "watch interval"),
-    (r"_COOLDOWN_MS$", "cooldown interval"),
-    (r"_REQUEUE_MS$", "requeue delay"),
-    (r"_HEARTBEAT_MS$", "heartbeat interval"),
-    (r"_INTERVAL_MS$", "sampling/poll interval"),
-    (r"_HOLD_MS$", "hold delay"),
-    (r"_RECHECK_MS$", "recheck interval"),
-    # buffers / flush / persistence plumbing (sinks)
-    (r"_BUFFER_MAX$", "write buffer size"),
-    (r"_FLUSH_MS$", "flush interval"),
-    (r"_FLUSH_ROWS$", "flush batch size"),
-    (r"_PERSIST_ENABLED$", "persistence on/off"),
-    (r"^SINK_", "sink drain/pool infra"),
-    (r"DRAIN", "sink drain"),
-    # browser / fetch transport infra
-    (r"^BROWSER_", "headless browser infra"),
-    # diagnostics / logging / instrumentation / tracing / profiling
-    (r"^DIAG_", "diagnostics instrumentation"),
-    (r"_INSTRUMENTATION$", "instrumentation toggle"),
-    (r"_SAMPLER$", "diagnostic sampler"),
-    (r"_SAMPLE_RATE$", "diagnostic sample rate"),
-    (r"_LOGGING_ENABLED$", "logging toggle"),
-    (r"SLOW_OP", "slow-op diagnostics"),
-    (r"STAGE_TIMERS$", "stage timing diagnostics"),
-    (r"RUNTIME_ENABLED$", "runtime diagnostics toggle"),
-    (r"RUNTIME_INTERVAL", "runtime diagnostics interval"),
-    (r"TRACE_URLS$", "url tracing diagnostics"),
-    (r"^BLOCK_MIN_MS$", "cpu-profile diagnostics"),
-    # worker / job / process orchestration & isolation
-    (r"^JOB_", "job orchestration"),
-    (r"^WORKER_", "worker orchestration"),
-    (r"ISOLATION", "process isolation"),
-    (r"^CIQ_CHILD", "child-process orchestration"),
-    (r"^CIQ_ISOLATED", "isolated child orchestration"),
-    (r"^CIQ_PROCESS_ROLE$", "process role"),
-    (r"^RUN_WORKER$", "worker launch toggle"),
-    (r"OWNERSHIP_WATCH", "ownership watchdog"),
-    # credit-breaker / pause (billing guardrails, not verdicts)
-    (r"^CREDIT_BREAKER", "credit breaker guardrail"),
-    (r"^CREDIT_PAUSE", "credit pause guardrail"),
-    (r"OFFPEAK", "off-peak scheduling guardrail"),
-    # usage / attribution persistence plumbing
-    (r"^LLM_USAGE_", "llm-usage logging plumbing"),
-    (r"^PAID_CALL_", "paid-call attribution plumbing"),
-    (r"^STAGE_PROFILE_", "stage-profile sink plumbing"),
-    # proxy / network / credential / endpoint plumbing
-    (r"^EVOMI_PROXY_", "proxy infra"),
-    (r"_PROXY_", "proxy infra"),
-    (r"_API_KEY$", "api credential"),
-    (r"_API_BASE$", "api endpoint"),
-    (r"_API_BASE_URL$", "api endpoint"),
-    (r"_BASE_URL$", "service endpoint"),
-    (r"_TOKEN$", "auth token"),
-    # server bind / build / environment identity
-    (r"^NODE_ENV$", "runtime environment flag"),
-    (r"^PORT$", "server bind port"),
-    (r"^HOME$", "home dir"),
-    (r"^GIT_SHA$", "build identity"),
-    (r"^SOURCE_SHA$", "build identity"),
-    (r"^GIT_", "build identity"),
-]
-
-_OPERATIONAL_COMPILED = [(re.compile(p), why) for p, why in _OPERATIONAL_PATTERNS]
 
 SCORING_RETRIEVAL = "scoring_retrieval"
 OPERATIONAL = "operational"
 
-# Explicit escape hatch: ENV names that match an operational pattern by accident
-# but are genuinely scoring/retrieval. Empty today (core-ws/core-sff are already
-# protected via klass in classify_entry); kept so a future exception is a one-line
-# add rather than a pattern rewrite.
-_SCORING_FORCE = set()
+# ── FORCED SCORING/RETRIEVAL ─────────────────────────────────────────────────
+# These families change WHICH evidence is gathered or WHICH provider responds, so
+# they are ALWAYS scoring_retrieval and may NEVER appear on the operational
+# allowlist (guarded at import — see _assert_allowlist_clean).
+#
+# Prefixes: discovery / fetch / search / retrieval / scoring / cascade knobs and
+#           the browser-PDF fallback all steer the evidence set or the scoring math.
+_FORCED_SCORING_PREFIXES = (
+    "DISCOVERY_",
+    "FETCH_",
+    "SEARCH_",
+    "RETRIEVAL_",
+    "SCORING_",
+    "CASCADE_",
+    "BROWSER_PDF_",
+)
+# Suffix: any provider credential — changes which provider answers / whether an
+# evidence source is reachable.
+_FORCED_SCORING_SUFFIXES = (
+    "_API_KEY",
+)
+# Job/pipeline run deadlines & budgets: a job/pipeline timeout or budget decides
+# whether the pipeline finishes and emits a full verdict, so it is verdict-moving.
+# Matches JOB_TIMEOUT_MS, JOB_TIMEOUT_BOOST_MS, PIPELINE_TIMEOUT_MS, ... but NOT
+# JOB_HEARTBEAT_MS (a heartbeat interval, operational).
+_FORCED_SCORING_REGEXES = (
+    re.compile(r"^(JOB|PIPELINE)_.*(_TIMEOUT_MS|_BUDGET_MS)$"),
+)
+
+
+def is_forced_scoring(name):
+    """True if NAME is in a family that must always be scoring_retrieval."""
+    if not name:
+        return False
+    if any(name.startswith(p) for p in _FORCED_SCORING_PREFIXES):
+        return True
+    if any(name.endswith(s) for s in _FORCED_SCORING_SUFFIXES):
+        return True
+    if any(rx.search(name) for rx in _FORCED_SCORING_REGEXES):
+        return True
+    return False
+
+
+# ── EXPLICIT OPERATIONAL ALLOWLIST ───────────────────────────────────────────
+# key -> one-line reason it is pure infra/runtime and cannot move a scoring
+# verdict. Hand-reviewed against the real registry. Anything NOT here defaults to
+# scoring_retrieval (strict). An entry that matches a forced-scoring family above
+# fails the import guard, preventing a verdict-affecting knob from being hidden
+# here.
+_OPERATIONAL_ALLOWLIST = {
+    # ── database / connection pools (transport & capacity, not methodology) ──
+    "DATABASE_URL": "postgres connection string — transport only",
+    "PG_CONNECTION_TIMEOUT_MS": "postgres connection-acquire timeout",
+    "PG_POOL_MAX": "postgres connection pool size",
+    "PG_QUERY_RETRIES": "db query retry budget (transport reliability)",
+    "PG_PAID_CALL_POOL_MAX": "pool size for the paid-call logging db",
+    "PG_RUN_MANIFEST_POOL_MAX": "pool size for the run-manifest db",
+    "PG_STAGE_PROFILE_POOL_MAX": "pool size for the stage-profile sink db",
+    "PG_USAGE_POOL_MAX": "pool size for the llm-usage logging db",
+
+    # ── diagnostics / logging / instrumentation (observability only) ──
+    "BLOCK_MIN_MS": "cpu-profile script event-loop-block threshold",
+    "DIAG_DB_INSTRUMENTATION": "db instrumentation on/off",
+    "DIAG_DB_SAMPLE_RATE": "db diagnostics sample rate",
+    "DIAG_PG_ACTIVITY_INTERVAL_MS": "pg-activity diagnostics interval",
+    "DIAG_PG_ACTIVITY_SAMPLER": "pg-activity diagnostics sampler on/off",
+    "DIAG_POOL_SAMPLER_MS": "pool diagnostics sampling interval",
+    "DIAG_RUNTIME_ENABLED": "runtime diagnostics on/off",
+    "DIAG_RUNTIME_INTERVAL_MS": "runtime diagnostics interval",
+    "DIAG_SLOW_OP_MS": "slow-op diagnostics threshold",
+    "DIAG_STAGE_TIMERS": "stage timing diagnostics on/off",
+
+    # ── billing / credit guardrails (pause/throttle work, do not alter verdicts) ──
+    "CREDIT_BREAKER_COOLDOWN_MS": "credit-breaker cooldown window",
+    "CREDIT_BREAKER_THRESHOLD": "credit-breaker trip threshold",
+    "CREDIT_BREAKER_WINDOW_MS": "credit-breaker rolling window",
+    "CREDIT_PAUSE_ENABLED": "pause work when no live provider / credit alert",
+    "CREDIT_PAUSE_REQUEUE_MS": "requeue delay while paused",
+    "OFFPEAK_GATE_ENABLED": "off-peak scheduling gate on/off",
+
+    # ── worker / job / process orchestration & isolation (no evidence/scoring change) ──
+    "CIQ_CHILD_POOL": "pre-warmed child-pool mode on/off",
+    "CIQ_CHILD_TEST_MODULE": "test-only child entry module override",
+    "CIQ_ISOLATED_CHILD": "marks a forked isolated child process",
+    "CIQ_PROCESS_ROLE": "process role (worker-parent vs job-child)",
+    "RUN_WORKER": "launch the in-process worker on/off",
+    "WORKER_CONCURRENCY": "worker throughput (parallel jobs), results independent",
+    "WORKER_ISOLATION_CHILD_NICE": "child process nice level",
+    "WORKER_ISOLATION_ENABLED": "run jobs in isolated child processes on/off",
+    "WORKER_ISOLATION_EXIT_GRACE_MS": "grace before SIGKILL after exit decision",
+    "WORKER_ISOLATION_KILL_GRACE_MS": "grace between SIGTERM and SIGKILL",
+    "WORKER_ISOLATION_PARENT_PG_RESERVE": "pg connections reserved for the parent",
+    "WORKER_ISOLATION_PARENT_POLL_MS": "parent-death watchdog poll interval",
+    "WORKER_ISOLATION_QUARANTINE_POLL_MS": "quarantine reap poll interval",
+    "WORKER_ISOLATION_REAP_WINDOW_MS": "descendant-reap window",
+    "WORKER_ISOLATION_STARTUP_TIMEOUT_MS": "child warm-up (module load) timeout",
+    "WORKER_LOCK_DURATION_MS": "job lock lease duration",
+    "WORKER_MAX_STALLED_COUNT": "max stalled re-processing count",
+    "WORKER_RUN_CLEANUP": "run worker cleanup pass on/off",
+    "WORKER_STALLED_INTERVAL_MS": "stalled-job check interval",
+    "OWNERSHIP_WATCH_MS": "job-ownership watchdog interval",
+    "JOB_HEARTBEAT_MS": "job heartbeat interval (liveness, not a run deadline)",
+    "RECONCILE_INTERVAL_MS": "reconciler sweep interval",
+
+    # ── usage / attribution / profiling persistence plumbing (write-side only) ──
+    "LLM_USAGE_BUFFER_MAX": "llm-usage write buffer size",
+    "LLM_USAGE_FLUSH_MS": "llm-usage flush interval",
+    "LLM_USAGE_FLUSH_ROWS": "llm-usage flush batch size",
+    "LLM_USAGE_LOGGING_ENABLED": "llm-usage logging on/off",
+    "PAID_CALL_ATTRIBUTION_ENABLED": "paid-call attribution logging on/off",
+    "PAID_CALL_BUFFER_MAX": "paid-call write buffer size",
+    "PAID_CALL_FLUSH_MS": "paid-call flush interval",
+    "PAID_CALL_FLUSH_ROWS": "paid-call flush batch size",
+    "STAGE_PROFILE_BUFFER_MAX": "stage-profile write buffer size",
+    "STAGE_PROFILE_FLUSH_MS": "stage-profile flush interval",
+    "STAGE_PROFILE_FLUSH_ROWS": "stage-profile flush batch size",
+    "STAGE_PROFILE_PERSIST_ENABLED": "stage-profile persistence on/off",
+
+    # ── sink drain / flush infra (genuine sink plumbing) ──
+    "SINK_DRAIN_DEADLINE_MS": "sink drain deadline on shutdown",
+    "SINK_POOL_END_CAP_MS": "sink pool end-of-run cap",
+
+    # ── proxy transport plumbing (network path; same proxy for all fetches) ──
+    "EVOMI_PROXY_HOST": "outbound proxy host",
+    "EVOMI_PROXY_PASS": "outbound proxy password",
+    "EVOMI_PROXY_PORT": "outbound proxy port",
+    "EVOMI_PROXY_USER": "outbound proxy username",
+
+    # ── headless browser PROCESS lifecycle (launch reliability, not fetch/PDF tuning) ──
+    "BROWSER_LAUNCH_ATTEMPTS": "headless browser launch retry count",
+    "BROWSER_LAUNCH_COOLDOWN_MS": "cooldown between browser launch attempts",
+
+    # ── compute/orchestration concurrency (throughput; per-item results independent) ──
+    "LLM_MAX_CONCURRENCY": "max parallel LLM calls (throughput)",
+    "MAX_CONCURRENT_BROWSER": "max parallel browser contexts (throughput)",
+    "MAX_CONCURRENT_SUBPROC": "max parallel extraction subprocesses (throughput)",
+    "MEASURE_CONCURRENCY": "scores measures in parallel; verdicts independent",
+
+    # ── server bind / build identity / runtime env ──
+    "NODE_ENV": "runtime environment flag",
+    "PORT": "http server bind port",
+    "HOME": "home directory (script path resolution)",
+    "GIT_SHA": "build identity",
+    "SOURCE_SHA": "build identity",
+
+    # ── server admin auth ──
+    "ADMIN_TOKEN": "admin-endpoint auth token (server infra, not a provider key)",
+
+    # ── dev / benchmark / trial harness knobs (never on the production scoring path) ──
+    "CS_GLM_TIMEOUT_MS": "cost-split benchmark script timeout",
+    "GATE7_TIMEOUT_MS": "gate7 bytes benchmark script timeout",
+    "INT_HOLD_MS": "trial-railway driver hold delay",
+    "INT_TIMEOUT_MS": "trial-railway driver timeout",
+    "REPRO_HOLD_MS": "browser-lifetime repro script hold delay",
+    "REPRO_CONCURRENCY": "browser-lifetime repro script concurrency",
+    "PROFILE_CONCURRENCY": "worker-blocking profile script concurrency",
+    "TV_CONCURRENCY": "third-vote benchmark script concurrency",
+}
+
+
+def _assert_allowlist_clean():
+    """Fail loudly if any operational allowlist entry is in a forced-scoring family.
+
+    This is the regression guard the task requires: it makes it impossible to
+    silently move a DISCOVERY_/FETCH_/SEARCH_/RETRIEVAL_/SCORING_/CASCADE_/
+    BROWSER_PDF_ / *_API_KEY / job+pipeline-timeout setting into the operational
+    bucket by adding it to the allowlist.
+    """
+    bad = sorted(k for k in _OPERATIONAL_ALLOWLIST if is_forced_scoring(k))
+    if bad:
+        raise ValueError(
+            "operational allowlist contains forced-scoring setting(s) "
+            "(these families must stay scoring_retrieval): " + ", ".join(bad)
+        )
+
+
+_assert_allowlist_clean()
 
 
 def classify_name(name):
-    """Classify a bare ENV var name by the operational NAME patterns alone.
+    """Classify a bare ENV var / setting name.
 
-    Used for `tail` entries and for any read NOT found in the curated
-    core-ws/core-sff sets (i.e. every genuinely new read). Returns OPERATIONAL
-    only on a positive infra-pattern match; otherwise SCORING_RETRIEVAL (strict).
+      1. forced-scoring family   -> scoring_retrieval (always)
+      2. on operational allowlist -> operational
+      3. otherwise                -> scoring_retrieval (strict default)
+
+    Used for `tail` entries and for any read NOT in the curated core-ws/core-sff
+    sets (i.e. every genuinely new read).
     """
-    if not name or name in _SCORING_FORCE:
+    if not name:
         return SCORING_RETRIEVAL
-    for rx, _why in _OPERATIONAL_COMPILED:
-        if rx.search(name):
-            return OPERATIONAL
+    if is_forced_scoring(name):
+        return SCORING_RETRIEVAL
+    if name in _OPERATIONAL_ALLOWLIST:
+        return OPERATIONAL
     return SCORING_RETRIEVAL
 
 
 def operational_reason(name):
-    """Return the short reason an ENV name is operational, or None."""
-    if not name or name in _SCORING_FORCE:
+    """Return the allowlist reason NAME is operational, or None if it is not."""
+    if not name or is_forced_scoring(name):
         return None
-    for rx, why in _OPERATIONAL_COMPILED:
-        if rx.search(name):
-            return why
-    return None
+    return _OPERATIONAL_ALLOWLIST.get(name)
 
 
 def classify_entry(klass, env, id_):
-    """Classify a registry entry. `klass` OVERRIDES name patterns for the two core
+    """Classify a registry entry. `klass` OVERRIDES the name rules for the two core
     buckets; `tail` (and anything else) is classified by name.
 
       core-ws / core-sff            -> scoring_retrieval (always)
