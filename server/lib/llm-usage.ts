@@ -17,6 +17,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isIsolatedChild, sendToParent } from "./isolation-ipc.js";
+import { drainBufferWithDeadline, endPoolWithCap } from "./sink-drain.js";
 
 // ─── Attribution context (propagated via AsyncLocalStorage) ──────────────────
 
@@ -347,15 +348,16 @@ export async function closeUsagePool(): Promise<void> {
   // FINAL DRAIN: persist every buffered row BEFORE the pool is ended, so no
   // cost-ledger row is ever dropped on shutdown. flushUsage() no-ops while
   // `closed` is true, so the drain must run with `closed` STILL false; it is set
-  // true only afterwards to block any re-open. flushUsage() splices before it
-  // writes and never requeues, so the buffer shrinks every pass even if the DB is
-  // down — the loop always terminates (the guard is belt-and-suspenders).
+  // true only afterwards to block any re-open. The drain is WALL-CLOCK bounded
+  // (≈5s): if the DB is unreachable it stops at the deadline, logs the count of
+  // rows it could not persist, and proceeds so shutdown stays bounded.
   try {
-    let guard = 0;
-    while (usageBuffer.length > 0 && guard++ < 10000) {
-      if (flushing) { await new Promise((r) => setImmediate(r)); continue; }
-      await flushUsage();
-    }
+    await drainBufferWithDeadline({
+      label: "llm-usage",
+      bufferLength: () => usageBuffer.length,
+      flushing: () => flushing,
+      flushOnce: flushUsage,
+    });
   } catch { /* best-effort: teardown must never throw */ }
   // Now block any future re-open and release the pool.
   closed = true;
@@ -363,7 +365,8 @@ export async function closeUsagePool(): Promise<void> {
   usagePool = null;
   if (!p) return;
   try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("usage"); } catch { /* diagnostics optional */ }
-  try { await p.end(); } catch { /* already ended */ }
+  // Cap end() too, so an in-flight connect to a down DB cannot re-hang close.
+  try { await endPoolWithCap(() => p.end()); } catch { /* already ended */ }
 }
 
 function ensureFlusher(): void {

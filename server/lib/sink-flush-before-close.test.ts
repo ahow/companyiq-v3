@@ -22,6 +22,14 @@ import {
   closePaidCallPool,
   __paidCallBufferLengthForTests,
 } from "./paid-call-attribution.js";
+import { drainBufferWithDeadline } from "./sink-drain.js";
+import {
+  ingestStageProfileRowFromChild,
+  closeStageProfilePool,
+  __stageProfileBufferLengthForTests,
+  STAGE_PROFILE_COLS,
+  type StageProfileRow,
+} from "./stage-profile-sink.js";
 
 const DB = process.env.DATABASE_URL || "postgres://ciq:ciq@127.0.0.1:5432/ciq";
 const REQUIRED = process.env.INT_REQUIRED === "1";
@@ -96,5 +104,117 @@ test("buffered paid-call (cost-ledger) row survives close*Pool()", async (t) => 
     await client.query("delete from paid_call_events where measure_id = $1", [tag]);
   } finally {
     await client.end().catch(() => {});
+  }
+});
+
+// Also close the stage-profile pool after the e2e test below (idempotent).
+after(async () => {
+  await closeStageProfilePool().catch(() => {});
+});
+
+// ── The added #68 asks: a ≈5s drain deadline, a warning logging the dropped-row
+//    count, and an unreachable-DB test that also bounds the drain to ≈7s. ──
+
+// (1) DETERMINISTIC unit test of the deadline + dropped-row-count warning, with NO
+// database. flushOnce never resolves (models a flush blocked on a dead DB) and the
+// buffer never drains, so the drain is GUARANTEED to hit the deadline — proving the
+// wall-clock bound fires and the warning reports the exact count left behind.
+test("drainBufferWithDeadline: stops at the deadline and warns with the dropped-row count", async () => {
+  const warnings: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (...a: unknown[]) => { warnings.push(a.join(" ")); };
+
+  // Model a flush blocked on a dead DB: it would only resolve far past the deadline.
+  // Back it with a REF'd timer so the event loop stays alive while the drain's own
+  // (unref'd) deadline timer fires — exactly as a real hung flush holds a ref'd TCP
+  // socket. The pending timers are cleared afterwards so the test leaks nothing.
+  const pending: NodeJS.Timeout[] = [];
+  const t0 = Date.now();
+  let res;
+  try {
+    res = await drainBufferWithDeadline({
+      label: "unit-test-sink",
+      bufferLength: () => 3,                       // never drains (always 3 buffered)
+      flushing: () => false,
+      flushOnce: () =>
+        new Promise<void>((resolve) => { pending.push(setTimeout(resolve, 10000)); }),
+      deadlineMs: 300,                              // short, for a fast test
+    });
+  } finally {
+    console.warn = realWarn;
+    pending.forEach((t) => clearTimeout(t));
+  }
+  const elapsed = Date.now() - t0;
+
+  assert.equal(res.timedOut, true, "must report it stopped on the deadline");
+  assert.equal(res.remaining, 3, "must report the 3 rows it could not persist");
+  assert.ok(elapsed < 3000, `drain must be bounded, took ${elapsed}ms`);
+  const warn = warnings.find((w) => w.includes("unit-test-sink") && w.includes("drain deadline"));
+  assert.ok(warn, `expected a drain-deadline warning, got: ${JSON.stringify(warnings)}`);
+  assert.ok(warn!.includes("3 buffered"), `warning must log the dropped-row count, got: ${warn}`);
+});
+
+// (2) Fast-path: when the buffer drains inside the budget there is NO timeout and
+// NO warning (the deadline must not fire on the healthy path).
+test("drainBufferWithDeadline: drains within budget without timing out or warning", async () => {
+  const warnings: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (...a: unknown[]) => { warnings.push(a.join(" ")); };
+
+  let count = 1;
+  let res;
+  try {
+    res = await drainBufferWithDeadline({
+      label: "unit-test-fast",
+      bufferLength: () => count,
+      flushing: () => false,
+      flushOnce: async () => { count = 0; }, // drains on the first pass
+      deadlineMs: 5000,
+    });
+  } finally {
+    console.warn = realWarn;
+  }
+
+  assert.equal(res.timedOut, false, "healthy drain must not time out");
+  assert.equal(res.remaining, 0, "buffer must be fully drained");
+  assert.equal(warnings.length, 0, `healthy drain must not warn, got: ${JSON.stringify(warnings)}`);
+});
+
+// (3) E2E: close*Pool() against an UNREACHABLE database must still return promptly
+// (bounded shutdown), never hang. Points the sink at a black-hole address (RFC5737
+// TEST-NET-1, 192.0.2.1 — not routed, so the connect hangs) with a high connect
+// timeout so the ≈5s drain deadline (not a fast connect-fail) is what bounds it.
+// Asserts ONLY the upper time bound, which holds whether the connect hangs (cut at
+// the deadline) or fast-fails — the deadline+warning mechanism itself is proven
+// deterministically by test (1) above.
+test("closeStageProfilePool() returns in under ~7s when the DB is unreachable", async () => {
+  const savedUrl = process.env.DATABASE_URL;
+  const savedTimeout = process.env.PG_CONNECTION_TIMEOUT_MS;
+  // Black-hole DB + a long connect timeout, so the drain deadline is the bound.
+  process.env.DATABASE_URL = "postgres://ciq:ciq@192.0.2.1:5432/ciq";
+  process.env.PG_CONNECTION_TIMEOUT_MS = "20000";
+
+  try {
+    // A well-formed stage-profile row (20 cols) so ingest accepts and buffers it.
+    const now = new Date().toISOString();
+    const row = [
+      999001, 999002, 999003, `attempt-${randomUUID()}`, 1, 999004, 999005,
+      "job", "scoring", "ok", "*",
+      1, 0, 0, 100, 100, 100, 100, now, now,
+    ] as unknown as StageProfileRow;
+    assert.equal(row.length, STAGE_PROFILE_COLS, "test row must match the column count");
+
+    assert.equal(__stageProfileBufferLengthForTests(), 0, "buffer must start empty");
+    ingestStageProfileRowFromChild(row);
+    assert.equal(__stageProfileBufferLengthForTests(), 1, "row must be buffered, not yet written");
+
+    const t0 = Date.now();
+    await closeStageProfilePool(); // must NOT hang on the unreachable DB
+    const elapsed = Date.now() - t0;
+
+    assert.ok(elapsed < 7000, `close must be bounded even with a down DB, took ${elapsed}ms`);
+  } finally {
+    if (savedUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = savedUrl;
+    if (savedTimeout === undefined) delete process.env.PG_CONNECTION_TIMEOUT_MS; else process.env.PG_CONNECTION_TIMEOUT_MS = savedTimeout;
   }
 });

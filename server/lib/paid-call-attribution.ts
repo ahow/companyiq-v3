@@ -28,6 +28,7 @@ import { randomUUID } from "node:crypto";
 import { isIsolatedChild, sendToParent } from "./isolation-ipc.js";
 import { getLlmContext, parseUsage, computeCost } from "./llm-usage.js";
 import { getDiagContext } from "./diag-context.js";
+import { drainBufferWithDeadline, endPoolWithCap } from "./sink-drain.js";
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -236,19 +237,23 @@ export async function closePaidCallPool(): Promise<void> {
   // `closed` is true, so the drain must run with `closed` STILL false; set it true
   // only afterwards. flushPaidCalls() splices before it writes and never requeues,
   // so the buffer shrinks every pass and the loop always terminates.
+  // WALL-CLOCK bounded (≈5s): if the DB is unreachable the drain stops at the
+  // deadline, logs the count of rows it could not persist, and proceeds.
   try {
-    let guard = 0;
-    while (buffer.length > 0 && guard++ < 10000) {
-      if (flushing) { await new Promise((r) => setImmediate(r)); continue; }
-      await flushPaidCalls();
-    }
+    await drainBufferWithDeadline({
+      label: "paid-call",
+      bufferLength: () => buffer.length,
+      flushing: () => flushing,
+      flushOnce: flushPaidCalls,
+    });
   } catch { /* best-effort: teardown must never throw */ }
   closed = true;
   const p = pool;
   pool = null;
   if (!p) return;
   try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("paid_call"); } catch { /* diagnostics optional */ }
-  try { await p.end(); } catch { /* already ended */ }
+  // Cap end() too, so an in-flight connect to a down DB cannot re-hang close.
+  try { await endPoolWithCap(() => p.end()); } catch { /* already ended */ }
 }
 
 function ensureFlusher(): void {
