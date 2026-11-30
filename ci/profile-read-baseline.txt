@@ -376,6 +376,8 @@ server/lib/scoring-fix-flags.ts	process.env.SCORING_RECENCY_WINDOW_YEARS
 server/lib/scoring-fix-flags.ts	process.env.SCORING_REQUIRED_FOR_TRACKS
 server/lib/scoring-fix-flags.ts	process.env.SCORING_TOPIC_TERMS
 server/lib/scoring-fix-flags.ts	process.env.VERDICT_STABILITY_K_BANDS
+server/lib/sink-drain.ts	process.env.SINK_DRAIN_DEADLINE_MS
+server/lib/sink-drain.ts	process.env.SINK_POOL_END_CAP_MS
 server/lib/stage-instrumentation.ts	process.env.STAGE_INSTRUMENTATION_POLICY
 server/lib/stage-profile-sink.ts	process.env.DATABASE_URL
 server/lib/stage-profile-sink.ts	process.env.PG_CONNECTION_TIMEOUT_MS

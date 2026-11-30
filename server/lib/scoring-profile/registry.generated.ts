@@ -462,6 +462,8 @@ export const GENERATED_SETTINGS: readonly SettingSpec[] = [
   { id: "SERP_API_KEY", env: "SERP_API_KEY", wsKey: null, type: "str-raw", default: null, precedence: "env-only", source: "server/lib/discovery.ts", klass: "tail", realFn: null },
   { id: "SESSION_SECRET", env: "SESSION_SECRET", wsKey: null, type: "str", default: "companyiq-v3-secret-change-in-production", precedence: "env-only", source: "server/middleware/auth.ts", klass: "tail", realFn: null },
   { id: "SINGLE_ACTIVE_BATCH", env: "SINGLE_ACTIVE_BATCH", wsKey: null, type: "bool-ne", default: "false", precedence: "env-only", source: "server/routes/api.ts", klass: "tail", realFn: null },
+  { id: "SINK_DRAIN_DEADLINE_MS", env: "SINK_DRAIN_DEADLINE_MS", wsKey: null, type: "str", default: "5000", precedence: "env-only", source: "server/lib/sink-drain.ts", klass: "tail", realFn: null },
+  { id: "SINK_POOL_END_CAP_MS", env: "SINK_POOL_END_CAP_MS", wsKey: null, type: "str", default: "1000", precedence: "env-only", source: "server/lib/sink-drain.ts", klass: "tail", realFn: null },
   { id: "SKIP_EXTRA_LLMS", env: "SKIP_EXTRA_LLMS", wsKey: null, type: "bool-eq", default: "1", precedence: "env-only", source: "server/scripts/variability_run.ts", klass: "tail", realFn: null },
   { id: "SOURCE_SHA", env: "SOURCE_SHA", wsKey: null, type: "str-raw", default: null, precedence: "env-only", source: "server/scripts/a5_replay_enqueue.ts", klass: "tail", realFn: null },
   { id: "STAGE_PROFILE_BUFFER_MAX", env: "STAGE_PROFILE_BUFFER_MAX", wsKey: null, type: "int", default: "5000", precedence: "env-only", source: "server/lib/stage-profile-sink.ts", klass: "tail", realFn: null },
