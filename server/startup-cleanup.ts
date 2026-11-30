@@ -16,6 +16,7 @@
 import { db } from "./db.js";
 import { sql } from "drizzle-orm";
 import { getQueue } from "./queue.js";
+import { restoreIntermediateCompaniesToLastCompleted } from "./lib/restore-completed.js";
 
 // A running batch is preserved whenever its persisted batch heartbeat is fresh.
 // The batch heartbeat is touched on every claim/progress/complete/fail, so a
@@ -105,16 +106,22 @@ export async function cleanupOnStartup(): Promise<void> {
       console.log(`[Startup] Marked ${failedJobs} orphaned job(s) as failed`);
     }
 
-    // 3. Reset any companies stuck in intermediate states (fetching/analyzing) back to idle
-    const companyResult = await db.execute(sql`
-      UPDATE companies 
-      SET analysis_status = 'idle'
-      WHERE analysis_status IN ('fetching', 'analyzing')
-      RETURNING id
-    `);
-    const resetCompanies = companyResult.rows.length;
-    if (resetCompanies > 0) {
-      console.log(`[Startup] Reset ${resetCompanies} company(ies) from intermediate state to idle`);
+    // 3. Reset any companies stuck in intermediate states (fetching/analyzing).
+    //    CRITICAL: a company left mid-flight when its batch was cancelled/orphaned
+    //    may ALREADY have a COMPLETED result from an earlier run (e.g. MICHELIN,
+    //    company 145: completed in batch 2763, re-enqueued + moved to fetching in
+    //    batch 2778, 2778 cancelled). Forcing it unconditionally to 'idle' here
+    //    destroyed that completed status/score. Instead, RESTORE each such company
+    //    to its last completed state (status='completed' + total_score + measures)
+    //    when one exists; only companies with NO prior completed run fall back to
+    //    'idle'. See server/lib/restore-completed.ts.
+    const { restored: restoredCompanies, idled: idledCompanies } =
+      await restoreIntermediateCompaniesToLastCompleted();
+    if (restoredCompanies > 0) {
+      console.log(`[Startup] Restored ${restoredCompanies} mid-flight company(ies) to their last completed state (preserving score)`);
+    }
+    if (idledCompanies > 0) {
+      console.log(`[Startup] Reset ${idledCompanies} company(ies) with no prior completed run from intermediate state to idle`);
     }
 
     // 4. Drain the BullMQ queue (remove all waiting/delayed jobs)
