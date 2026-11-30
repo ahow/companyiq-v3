@@ -61,6 +61,17 @@ export interface SettingSpec {
   readonly source: string;
   /** Migration class: "core-ws" | "core-sff" | "tail". */
   readonly klass: string;
+  /** Coarse bucket for the read-ratchet stop-and-ask split:
+   *  "scoring_retrieval" — affects scoring math / model & provider selection /
+   *    prompts / retrieval & discovery behaviour / verdict-moving thresholds; a
+   *    NEW read is a methodology change -> STOP-AND-ASK (maintainer approval).
+   *  "operational" — pure infra/runtime knob (timeouts, pool sizes, concurrency,
+   *    drain/deadline caps, buffers, diagnostics, worker orchestration, proxy/
+   *    credential plumbing) that cannot move a verdict; a NEW read may be
+   *    baselined autonomously. Derived from `klass`+name by
+   *    ci/setting_classification.py (core-ws/core-sff are always
+   *    scoring_retrieval; tail is classified by name). */
+  readonly category: "scoring_retrieval" | "operational";
   /** Name of the real exported function the equivalence test cross-checks against
    *  (scoring-fix-flags.ts), when a clean 1:1 accessor exists. */
   readonly realFn: string | null;

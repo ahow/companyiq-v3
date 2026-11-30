@@ -172,3 +172,81 @@ test("records a fully dynamic key once per file as process.env.<dynamic>", () =>
   assert.equal(status, 1, out);
   assert.match(out, /process\.env\.<dynamic>/);
 });
+
+// ── P1.3 follow-up (1): category-aware stop-and-ask split ─────────────────────
+// A NEW read's governance depends on WHAT it reads (ci/setting_classification.py):
+//   operational (infra/runtime: timeouts, pool sizes, drains, concurrency) →
+//     tracked + reported but ALLOWED AUTONOMOUSLY (gate PASSES);
+//   scoring_retrieval (anything that can move a verdict) → STOP-AND-ASK (FAILS).
+// Fixture env names are not in the repo registry, so they fall through to
+// classify_name() — the same rule that classifies brand-new reads in real CI.
+
+test("PASSES autonomously when the only new read is OPERATIONAL (infra timeout)", () => {
+  // `_TIMEOUT_MS` matches an operational pattern -> operational -> autonomous pass.
+  // Same category as the sink-drain.ts settings that motivated this split.
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const t = process.env.WIDGET_FETCH_TIMEOUT_MS;\n" },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 0, out);
+  // Still tracked/reported, not silently ignored:
+  assert.match(out, /NEW OPERATIONAL/);
+  assert.match(out, /WIDGET_FETCH_TIMEOUT_MS/);
+});
+
+test("PASSES autonomously for a new operational sink-drain-style read", () => {
+  // `SINK_` + `_DEADLINE_MS` are operational patterns (the real sink-drain.ts case).
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const d = process.env.SINK_FLUSH_DEADLINE_MS;\n" },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 0, out);
+  assert.match(out, /SINK_FLUSH_DEADLINE_MS/);
+});
+
+test("FAILS (stop-and-ask) when a new SCORING/RETRIEVAL read is added", () => {
+  // No operational pattern matches -> scoring_retrieval (strict default) -> the
+  // gate must FAIL and demand maintainer approval, exactly as before the split.
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const s = process.env.NEW_SCORING_KNOB;\n" },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /SCORING\/RETRIEVAL/);
+  assert.match(out, /NEW_SCORING_KNOB/);
+  assert.match(out, /maintainer approval/);
+});
+
+test("FAILS when new reads mix operational and scoring/retrieval (scoring dominates)", () => {
+  // An operational read alone would pass, but any new scoring/retrieval read in
+  // the same change still trips stop-and-ask — the operational one is reported too.
+  const { root, baseline } = fixture(
+    {
+      "server/lib/a.ts":
+        "export const k = process.env.KEEP;\n" +
+        "export const t = process.env.CACHE_POOL_MAX;\n" +      // operational
+        "export const s = process.env.RETRIEVAL_FUDGE_FACTOR;\n", // scoring_retrieval
+    },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /RETRIEVAL_FUDGE_FACTOR/);
+  assert.match(out, /NEW OPERATIONAL/);          // operational one still tracked
+  assert.match(out, /CACHE_POOL_MAX/);
+});
+
+test("new scoring/retrieval settings.<key> read still trips stop-and-ask", () => {
+  // A per-workspace settings.<key> not in the registry -> scoring_retrieval -> FAIL.
+  const { root, baseline } = fixture(
+    { "server/lib/a.ts": "export const k = process.env.KEEP;\nexport const t = settings.new_scoring_thing;\n" },
+    ["server/lib/a.ts\tprocess.env.KEEP"],
+  );
+  const { status, out } = runGate(root, baseline);
+  assert.equal(status, 1, out);
+  assert.match(out, /settings\.new_scoring_thing/);
+  assert.match(out, /SCORING\/RETRIEVAL/);
+});

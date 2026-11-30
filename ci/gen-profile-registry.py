@@ -23,9 +23,18 @@ read:  python3 ci/gen-profile-registry.py
 """
 import re
 import os
+import sys
 import json
 import glob
 from collections import defaultdict, Counter
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+# Shared classification rule (scoring_retrieval | operational). Single source of
+# truth, also used by ci/count-profile-reads.py so the registry's `category`
+# field and the read-ratchet's stop-and-ask split can never disagree.
+from setting_classification import classify_entry  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "server", "lib", "scoring-profile", "registry.generated.ts")
@@ -194,6 +203,10 @@ def build_registry():
         ty, dflt, f, _ln = extract_tail(name, reads[name])
         reg.append({"id": name, "env": name, "wsKey": None, "type": ty, "default": dflt,
                     "precedence": "env-only", "source": f, "klass": "tail", "realFn": None})
+    # Coarse bucket for the read-ratchet split (scoring_retrieval | operational).
+    # klass drives core-ws/core-sff; tail is classified by name pattern.
+    for e in reg:
+        e["category"] = classify_entry(e["klass"], e["env"], e["id"])
     return reg
 
 
@@ -219,10 +232,10 @@ def emit(reg):
     ]
     for e in reg:
         lines.append(
-            "  { id: %s, env: %s, wsKey: %s, type: %s, default: %s, precedence: %s, source: %s, klass: %s, realFn: %s },"
+            "  { id: %s, env: %s, wsKey: %s, type: %s, default: %s, precedence: %s, source: %s, klass: %s, category: %s, realFn: %s },"
             % (json.dumps(e["id"]), js(e["env"]), js(e["wsKey"]), json.dumps(e["type"]),
                js(e["default"]), json.dumps(e["precedence"]), json.dumps(e["source"]),
-               json.dumps(e["klass"]), js(e["realFn"])))
+               json.dumps(e["klass"]), json.dumps(e["category"]), js(e["realFn"])))
     lines.append("] as const;")
     lines.append("")
     open(OUT, "w").write("\n".join(lines))
@@ -233,4 +246,5 @@ if __name__ == "__main__":
     emit(reg)
     print("wrote %s with %d entries" % (os.path.relpath(OUT, ROOT), len(reg)))
     print("by klass:", dict(Counter(e["klass"] for e in reg)))
+    print("by category:", dict(Counter(e["category"] for e in reg)))
     print("with realFn cross-check:", sum(1 for e in reg if e["realFn"]))

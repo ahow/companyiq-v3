@@ -40,13 +40,38 @@ baseline to lock the win.
           python3 ci/count-profile-reads.py --write-baseline
           python3 ci/count-profile-reads.py --root DIR --baseline FILE  # tests
 
-── BASELINE GOVERNANCE (stop-and-ask) ───────────────────────────────────────
-  ci/profile-read-baseline.txt is a BASELINE file. Per the project rule, any
-  change to a baseline file (profile-read-baseline.txt, tsc-baseline-errors.txt,
-  quarantine.txt) is STOP-AND-ASK: it is listed in the PR description for the
-  maintainer's explicit approval and is NOT raised autonomously. This script
-  therefore never rewrites the baseline on a normal run — only `--write-baseline`
-  does, and that output must be reviewed and approved before merge.
+── BASELINE GOVERNANCE — CATEGORY-AWARE STOP-AND-ASK (P1.3 follow-up 1) ──────
+  The ratchet protects scoring DETERMINISM/METHODOLOGY, so a new read's
+  governance now depends on WHAT it reads. Every setting is classified
+  scoring_retrieval vs operational by ci/setting_classification.py (the same
+  module gen-profile-registry.py uses to stamp each registry entry's `category`):
+
+    scoring_retrieval — can change scoring math / measures / weights / model &
+                        provider selection / prompts / retrieval behaviour /
+                        verdict thresholds. A NEW such read FAILS the gate and is
+                        STOP-AND-ASK: it must be listed in the PR for the
+                        maintainer's explicit approval (as before, never raised
+                        autonomously).
+    operational       — pure infra/runtime (timeouts, pool sizes, drain/deadline
+                        caps, concurrency, logging, proxy/credential plumbing,
+                        build identity). A NEW such read is STILL TRACKED and
+                        reported (never silently ignored) but PASSES the gate —
+                        the baseline may be raised AUTONOMOUSLY (no maintainer
+                        stop-and-ask). Update it with `--write-baseline`.
+
+  A signature's bucket is looked up from registry.generated.ts's `category`
+  (regenerated earlier in CI, so always fresh) and falls back to classify_name()
+  for any read not in the registry (e.g. a brand-new read / settings.<key> /
+  <dynamic>). The fallback default is scoring_retrieval (STRICT), so an
+  unrecognised new read still trips stop-and-ask — mis-classification can only
+  ever ask for MORE review, never less. Concretely: the two sink-drain.ts infra
+  timeouts (SINK_DRAIN_DEADLINE_MS, SINK_POOL_END_CAP_MS) are operational, so a
+  future operational-only increase passes; a new scoring/retrieval read still
+  demands maintainer approval.
+
+  `--write-baseline` still rewrites the WHOLE baseline (both buckets); for
+  scoring/retrieval additions that write must be reviewed and approved before
+  merge, for operational-only additions it may be committed autonomously.
 """
 import re
 import os
@@ -55,8 +80,20 @@ import glob
 import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+# Shared classification rule — the SAME module ci/gen-profile-registry.py uses to
+# stamp each registry entry's `category`, so the registry and this gate can never
+# disagree about what is operational vs scoring/retrieval.
+from setting_classification import classify_name, SCORING_RETRIEVAL, OPERATIONAL  # noqa: E402
+
 DEFAULT_ROOT = os.path.dirname(HERE)
 DEFAULT_BASELINE = os.path.join(HERE, "profile-read-baseline.txt")
+# Generated registry carries the authoritative per-setting `category`. Loaded as
+# the primary lookup for a signature's bucket; classify_name() is the fallback for
+# any read not present in it (e.g. a brand-new read, a settings.<key>, <dynamic>).
+DEFAULT_REGISTRY = os.path.join(DEFAULT_ROOT, "server", "lib", "scoring-profile",
+                                "registry.generated.ts")
 
 # The loader package is the ONE place setting reads are allowed — exclude it.
 EXCLUDE_DIR = os.path.join("server", "lib", "scoring-profile")
@@ -197,9 +234,66 @@ def read_baseline(path):
         return sorted({ln.rstrip("\n") for ln in fh if ln.strip() and not ln.lstrip().startswith("#")})
 
 
+# ── Registry-backed category lookup ──────────────────────────────────────────
+# Parse the AUTHORITATIVE per-setting `category` off registry.generated.ts so this
+# gate and the generated registry can never disagree. CI regenerates the registry
+# (deterministic-regen step) BEFORE this gate runs, so the map is always fresh.
+_ENTRY_ENV_RE = re.compile(r'\benv:\s*"([^"]+)"')
+_ENTRY_WSKEY_RE = re.compile(r'\bwsKey:\s*"([^"]+)"')
+_ENTRY_CAT_RE = re.compile(r'\bcategory:\s*"([^"]+)"')
+
+
+def load_registry_categories(path):
+    """Return (env_cat, ws_cat): {ENV_NAME: category}, {ws_key: category}.
+
+    Missing or unparsable registry -> two empty maps (classify_name() then governs
+    every signature, i.e. the fixtures in the test-suite work with no registry).
+    """
+    env_cat, ws_cat = {}, {}
+    if not path or not os.path.exists(path):
+        return env_cat, ws_cat
+    with open(path) as fh:
+        for line in fh:
+            cat = _ENTRY_CAT_RE.search(line)
+            if not cat:
+                continue
+            cat = cat.group(1)
+            m = _ENTRY_ENV_RE.search(line)
+            if m:
+                env_cat[m.group(1)] = cat
+            m = _ENTRY_WSKEY_RE.search(line)
+            if m:
+                ws_cat[m.group(1)] = cat
+    return env_cat, ws_cat
+
+
+def signature_category(sig, env_cat, ws_cat):
+    """Bucket a `relpath\\ttoken` signature into scoring_retrieval | operational.
+
+      settings.<key>        -> registry ws category, else scoring_retrieval (strict:
+                               per-workspace settings are the scoring/retrieval knobs)
+      process.env.<dynamic> -> scoring_retrieval (unknowable key -> strict)
+      process.env.NAME      -> registry env category, else classify_name(NAME)
+    """
+    token = sig.split("\t", 1)[1] if "\t" in sig else sig
+    if token.startswith("settings."):
+        key = token[len("settings."):]
+        return ws_cat.get(key, SCORING_RETRIEVAL)
+    if token.startswith("process.env."):
+        name = token[len("process.env."):]
+        if name == "<dynamic>":
+            return SCORING_RETRIEVAL
+        if name in env_cat:
+            return env_cat[name]
+        return classify_name(name)
+    # Unknown token shape -> strict.
+    return SCORING_RETRIEVAL
+
+
 def main(argv):
     root = DEFAULT_ROOT
     baseline_file = DEFAULT_BASELINE
+    registry_file = DEFAULT_REGISTRY
     write = False
     i = 1
     while i < len(argv):
@@ -210,6 +304,8 @@ def main(argv):
             i += 1; root = os.path.abspath(argv[i])
         elif a == "--baseline":
             i += 1; baseline_file = os.path.abspath(argv[i])
+        elif a == "--registry":
+            i += 1; registry_file = os.path.abspath(argv[i])
         else:
             print("unknown arg: %s" % a, file=sys.stderr)
             return 2
@@ -236,14 +332,33 @@ def main(argv):
     new = sorted(current_set - baseline_set)
     removed = sorted(baseline_set - current_set)
 
-    if new:
-        print("::error::new profile-read signature(s) not in the baseline:")
-        for s in new:
+    # Split NEW signatures by category (registry-backed, classify_name fallback).
+    env_cat, ws_cat = load_registry_categories(registry_file)
+    new_scoring = [s for s in new if signature_category(s, env_cat, ws_cat) == SCORING_RETRIEVAL]
+    new_operational = [s for s in new if signature_category(s, env_cat, ws_cat) == OPERATIONAL]
+
+    # Operational-only new reads are STILL tracked/reported (nothing silently
+    # ignored) but are allowed AUTONOMOUSLY — no maintainer stop-and-ask. The
+    # baseline must still be updated (--write-baseline) so the ratchet stays tight.
+    if new_operational:
+        print("profile-read ratchet: %d NEW OPERATIONAL signature(s) "
+              "(infra/runtime — allowed autonomously, no maintainer approval):"
+              % len(new_operational))
+        for s in new_operational:
             print("  + " + s.replace("\t", "  "))
-        print("A setting read was added outside the ScoringProfile loader.")
-        print("Migrate it to resolveProfile(...). If intentional, the baseline must")
-        print("change — baseline changes are STOP-AND-ASK: list it in the PR")
-        print("description for maintainer approval (do not raise it autonomously).")
+        print("These are tracked, not ignored: update the baseline to lock them in")
+        print("with  python3 ci/count-profile-reads.py --write-baseline")
+
+    # A NEW SCORING/RETRIEVAL read can move a verdict -> STOP-AND-ASK as before.
+    if new_scoring:
+        print("::error::new SCORING/RETRIEVAL profile-read signature(s) not in the baseline:")
+        for s in new_scoring:
+            print("  + " + s.replace("\t", "  "))
+        print("A scoring/retrieval setting read was added outside the ScoringProfile loader.")
+        print("This can change scoring results or retrieval behaviour. Migrate it to")
+        print("resolveProfile(...). If intentional, the baseline must change — a scoring/")
+        print("retrieval baseline change is STOP-AND-ASK: list it in the PR description")
+        print("for explicit maintainer approval (do NOT raise it autonomously).")
         return 1
 
     if removed:
@@ -251,7 +366,11 @@ def main(argv):
         for s in removed:
             print("  - " + s.replace("\t", "  "))
 
-    print("profile-read ratchet: PASS (current signature set is a subset of the baseline)")
+    if new_operational:
+        print("profile-read ratchet: PASS (only new reads are OPERATIONAL — "
+              "autonomously allowed; no new scoring/retrieval reads)")
+    else:
+        print("profile-read ratchet: PASS (current signature set is a subset of the baseline)")
     return 0
 
 
