@@ -2353,9 +2353,52 @@ export async function setBatchRunStatus(batchId: number, status: string, reason?
   return true;
 }
 
-/** Mark a batch's snapshot as successfully saved. */
-export async function markBatchSnapshotSaved(batchId: number) {
-  await db.execute(sql`UPDATE batch_runs SET snapshot_saved = TRUE WHERE id = ${batchId}`);
+/**
+ * Record that a batch's finalise has run.
+ *
+ * Semantics (deliberately NOT strict — see PR superseding #72):
+ *   - `snapshot_saved = TRUE` means "finalise ran for this batch". It is flipped
+ *     UNCONDITIONALLY, regardless of how many result rows were written. This is
+ *     what lets an empty / zero-scored terminal batch settle: it stops
+ *     getCompletedBatchesMissingSnapshot retrying it forever (and crowding out
+ *     its LIMIT 20), and lets the recoverable / clearable banners clear.
+ *   - `snapshot_rows` records how many analysis_results rows actually exist for
+ *     the batch. 0 is a LEGITIMATE "finalise ran, nothing to save" outcome, not
+ *     a failure. This is the signal that replaces the rejected strict-flag
+ *     approach: the "did any row get written?" question is answered here, without
+ *     corrupting snapshot_saved's meaning.
+ *
+ * Both are set in a single UPDATE; the written row count is read back via
+ * RETURNING so callers/tests can see it. A 0 row count is logged informationally.
+ *
+ * `deps.execute` is a test seam (defaults to the real db.execute). Returns
+ * `{ flipped, rows }` — `flipped` is whether the batch row was updated at all
+ * (false only if the id does not exist); `rows` is the recorded snapshot_rows.
+ * The richer return is backward-compatible: existing callers ignore it.
+ */
+export async function markBatchSnapshotSaved(
+  batchId: number,
+  deps: { execute?: (query: any) => Promise<any> } = {},
+): Promise<{ flipped: boolean; rows: number }> {
+  const execute = deps.execute ?? ((query: any) => db.execute(query));
+  const res = await execute(sql`
+    UPDATE batch_runs
+    SET snapshot_saved = TRUE,
+        snapshot_rows = (SELECT COUNT(*)::int FROM analysis_results WHERE batch_id = ${batchId})
+    WHERE id = ${batchId}
+    RETURNING snapshot_rows
+  `);
+  const rowsArr = (res as any)?.rows ?? [];
+  const flipped = (((res as any)?.rowCount ?? rowsArr.length) ?? 0) > 0;
+  const rows = Number(rowsArr[0]?.snapshot_rows ?? 0);
+  if (flipped && rows === 0) {
+    console.warn(
+      "[Storage] markBatchSnapshotSaved: batch " + batchId +
+      " finalised with 0 analysis_results rows — snapshot_saved=TRUE, snapshot_rows=0 " +
+      "(legitimate 'finalise ran, nothing to save' state, NOT a failure)",
+    );
+  }
+  return { flipped, rows };
 }
 
 /** Mark a batch as needing a snapshot save (failed on first attempt). */

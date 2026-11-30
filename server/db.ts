@@ -957,6 +957,25 @@ export async function initializeDatabase(): Promise<void> {
       WHERE status = 'completed' AND snapshot_saved = FALSE
         AND id IN (SELECT DISTINCT (results_data->>'batchId')::int FROM analysis_results WHERE results_data->>'batchId' IS NOT NULL)
     `);
+    // snapshot_rows: how many analysis_results rows the finalise actually wrote.
+    //   NULL  = finalise has not run yet (pending) — the DEFAULT, distinct from 0;
+    //   0     = finalise ran but there was nothing to save (every job failed /
+    //           zero-scored terminal batch) — a LEGITIMATE state, NOT a failure;
+    //   >0    = that many rows were written.
+    // This keeps snapshot_saved meaning "finalise ran" (so an empty terminal batch
+    // is NOT retried forever by getCompletedBatchesMissingSnapshot and the
+    // recoverable/clearable banners can clear) while still exposing "did any row
+    // get written?" via a dedicated column instead of corrupting snapshot_saved.
+    await db.execute(sql`ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS snapshot_rows INTEGER`);
+    // Backfill: for batches already marked snapshot_saved, record their real
+    // analysis_results count (idempotent — only fills rows still NULL), mirroring
+    // the snapshot_saved backfill above. Uses the FK batch_id column directly.
+    await db.execute(sql`
+      UPDATE batch_runs b SET snapshot_rows = (
+        SELECT COUNT(*)::int FROM analysis_results ar WHERE ar.batch_id = b.id
+      )
+      WHERE b.snapshot_saved = TRUE AND b.snapshot_rows IS NULL
+    `);
     // Dead-fetch diagnosis fix 1: record failure reason on documents
     await db.execute(sql`ALTER TABLE documents ADD COLUMN IF NOT EXISTS failure_reason TEXT`);
     await db.execute(sql`ALTER TABLE documents ALTER COLUMN failure_reason SET DEFAULT 'unspecified'`);
