@@ -17,6 +17,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isIsolatedChild, sendToParent } from "./isolation-ipc.js";
+import { drainBufferWithDeadline, endPoolWithCap } from "./sink-drain.js";
 
 // ─── Attribution context (propagated via AsyncLocalStorage) ──────────────────
 
@@ -333,12 +334,10 @@ async function getUsagePool(): Promise<import("pg").Pool> {
  * pool was ever opened (lazy), and safe to call repeatedly.
  */
 export async function closeUsagePool(): Promise<void> {
-  // Set closed FIRST so a beforeExit/flush racing with teardown no-ops instead of
-  // re-opening the pool (the re-open was the source of the lingering idle sockets
-  // that kept `node --test` alive ~30s past the suite).
-  closed = true;
+  // Stop the periodic flusher and detach the exit listeners FIRST, so nothing
+  // re-arms the timer or races the final drain below. (A re-opened pool was the
+  // source of the lingering idle sockets that kept `node --test` alive ~30s.)
   if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
-  // Detach the process-exit listener so a late beforeExit cannot call flushUsage().
   if (onExitHook) {
     process.removeListener("SIGTERM", onExitHook);
     process.removeListener("SIGINT", onExitHook);
@@ -346,11 +345,28 @@ export async function closeUsagePool(): Promise<void> {
     onExitHook = null;
   }
   shutdownHooked = false;
+  // FINAL DRAIN: persist every buffered row BEFORE the pool is ended, so no
+  // cost-ledger row is ever dropped on shutdown. flushUsage() no-ops while
+  // `closed` is true, so the drain must run with `closed` STILL false; it is set
+  // true only afterwards to block any re-open. The drain is WALL-CLOCK bounded
+  // (≈5s): if the DB is unreachable it stops at the deadline, logs the count of
+  // rows it could not persist, and proceeds so shutdown stays bounded.
+  try {
+    await drainBufferWithDeadline({
+      label: "llm-usage",
+      bufferLength: () => usageBuffer.length,
+      flushing: () => flushing,
+      flushOnce: flushUsage,
+    });
+  } catch { /* best-effort: teardown must never throw */ }
+  // Now block any future re-open and release the pool.
+  closed = true;
   const p = usagePool;
   usagePool = null;
   if (!p) return;
   try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("usage"); } catch { /* diagnostics optional */ }
-  try { await p.end(); } catch { /* already ended */ }
+  // Cap end() too, so an in-flight connect to a down DB cannot re-hang close.
+  try { await endPoolWithCap(() => p.end()); } catch { /* already ended */ }
 }
 
 function ensureFlusher(): void {

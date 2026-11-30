@@ -28,6 +28,7 @@ import { randomUUID } from "node:crypto";
 import { isIsolatedChild, sendToParent } from "./isolation-ipc.js";
 import { getLlmContext, parseUsage, computeCost } from "./llm-usage.js";
 import { getDiagContext } from "./diag-context.js";
+import { drainBufferWithDeadline, endPoolWithCap } from "./sink-drain.js";
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -220,9 +221,9 @@ async function getPool(): Promise<import("pg").Pool> {
  * (lazy) and safe to call repeatedly.
  */
 export async function closePaidCallPool(): Promise<void> {
-  // Set closed FIRST so a flush racing with teardown no-ops instead of re-opening
-  // the pool (the re-open kept idle sockets alive ~30s past the suite).
-  closed = true;
+  // Stop the periodic flusher and detach the exit listeners FIRST, so nothing
+  // re-arms the timer or races the final drain below (the re-open kept idle
+  // sockets alive ~30s past the suite).
   if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
   if (onExitHook) {
     process.removeListener("SIGTERM", onExitHook);
@@ -231,11 +232,28 @@ export async function closePaidCallPool(): Promise<void> {
     onExitHook = null;
   }
   shutdownHooked = false;
+  // FINAL DRAIN: persist every buffered paid-call row BEFORE the pool is ended, so
+  // no cost-ledger row is dropped on shutdown. flushPaidCalls() no-ops while
+  // `closed` is true, so the drain must run with `closed` STILL false; set it true
+  // only afterwards. flushPaidCalls() splices before it writes and never requeues,
+  // so the buffer shrinks every pass and the loop always terminates.
+  // WALL-CLOCK bounded (≈5s): if the DB is unreachable the drain stops at the
+  // deadline, logs the count of rows it could not persist, and proceeds.
+  try {
+    await drainBufferWithDeadline({
+      label: "paid-call",
+      bufferLength: () => buffer.length,
+      flushing: () => flushing,
+      flushOnce: flushPaidCalls,
+    });
+  } catch { /* best-effort: teardown must never throw */ }
+  closed = true;
   const p = pool;
   pool = null;
   if (!p) return;
   try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("paid_call"); } catch { /* diagnostics optional */ }
-  try { await p.end(); } catch { /* already ended */ }
+  // Cap end() too, so an in-flight connect to a down DB cannot re-hang close.
+  try { await endPoolWithCap(() => p.end()); } catch { /* already ended */ }
 }
 
 function ensureFlusher(): void {
