@@ -2451,7 +2451,10 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
     // F4 CSV_RUN_MANIFEST_EXPORT (default off): add a run-header section + per-company
     // corpus columns. When OFF the CSV is byte-for-byte unchanged.
     const manifestOn = csvRunManifestExportEnabled();
-    const baseHeaders = ["Company", "ISIN", "Sector", "Country", "Total Score (%)", "Measures Met", "Measures Total", "Coverage Level", "Missing Tier 1 Sources"];
+    // "Analysis Status" surfaces partial companies (soft-deadline/operator abort-flush)
+    // distinctly from fully 'completed' ones, so a partial run is never read as complete
+    // in the exported spreadsheet. Sourced from the per-company snapshot manifest.
+    const baseHeaders = ["Company", "ISIN", "Sector", "Country", "Analysis Status", "Total Score (%)", "Measures Met", "Measures Total", "Coverage Level", "Missing Tier 1 Sources"];
     const measureHeaders: string[] = [];
     for (const title of measureTitles) {
       measureHeaders.push(`${title} - Score`);
@@ -2587,6 +2590,9 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
         r.isin || "",
         r.sector || "",
         r.country || "",
+        // Partial companies carry analysisStatus='partial' in the snapshot manifest;
+        // everything else in a saved results snapshot is a completed analysis.
+        r.manifest?.analysisStatus || "completed",
         binaryTotalScore,
         binaryMeasuresMet,
         r.measuresTotalCount ?? "",

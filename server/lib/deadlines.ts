@@ -165,13 +165,28 @@ export function assertDeadlineOrdering(d: ResolvedDeadlines): void {
   }
 }
 
-/** Convenience: one-line human summary for startup logs. */
+/**
+ * Convenience: one-line human summary for startup logs. Renders each deadline in
+ * MINUTES (with the exact ms in parentheses) so a production boot line unambiguously
+ * shows e.g. "pipeline soft=72m (4320000ms) → hard=75m (4500000ms) → watchdog=80m
+ * (4800000ms) (grace 3m; margin 5m; derived, CLAMPED)". Minutes are rounded to one
+ * decimal only when not whole, so clean prod values read as whole minutes.
+ */
 export function describeDeadlines(d: ResolvedDeadlines): string {
-  const m = (ms: number) => `${Math.round(ms / 1000)}s`;
+  const fmt = (ms: number) => {
+    const mins = ms / 60000;
+    const minStr = Number.isInteger(mins) ? `${mins}m` : `${mins.toFixed(1)}m`;
+    return `${minStr} (${ms}ms)`;
+  };
+  const minsOnly = (ms: number) => {
+    const mins = ms / 60000;
+    return Number.isInteger(mins) ? `${mins}m` : `${mins.toFixed(1)}m`;
+  };
   return (
-    `pipeline soft=${m(d.pipelineDeadlineMs)} → hard=${m(d.pipelineHardTimeoutMs)} ` +
-    `(grace ${m(d.pipelineFlushGraceMs)}) → watchdog=${m(d.jobWatchdogMs)} ` +
-    `(margin ${m(d.jobWatchdogMarginMs)}; ${d.derivedWatchdog ? "derived" : "explicit"}` +
+    `pipeline soft=${fmt(d.pipelineDeadlineMs)} → hard=${fmt(d.pipelineHardTimeoutMs)} → ` +
+    `watchdog=${fmt(d.jobWatchdogMs)} ` +
+    `(grace ${minsOnly(d.pipelineFlushGraceMs)}; margin ${minsOnly(d.jobWatchdogMarginMs)}; ` +
+    `${d.derivedWatchdog ? "derived" : "explicit"}` +
     `${d.clampedWatchdog ? ", CLAMPED" : ""})`
   );
 }

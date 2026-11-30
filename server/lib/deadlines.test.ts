@@ -77,6 +77,25 @@ test("PROD INVERSION is auto-corrected: watchdog 55m <= pipeline hard 75m is cla
   assert.doesNotThrow(() => assertDeadlineOrdering(d));
 });
 
+test("PROD CONFIG lock: {PIPELINE_TIMEOUT_MS:4500000, JOB_TIMEOUT_MS:3300000} resolves to EXACTLY 72/75/80", () => {
+  // Locks the "production will actually get 72/75/80" guarantee against the exact
+  // env values deployed on companyiq.online. If anyone changes the flush-grace or
+  // watchdog-margin defaults, or the back-compat derivation, this test fails loudly.
+  const d = resolveDeadlines({
+    PIPELINE_TIMEOUT_MS: "4500000", // 75 min (hard backstop)
+    JOB_TIMEOUT_MS: "3300000", // 55 min (below hard → clamped up)
+  } as NodeJS.ProcessEnv);
+  assert.equal(d.pipelineDeadlineMs, 4_320_000, "SOFT must be 72 min (75 - 3 flush grace)");
+  assert.equal(d.pipelineHardTimeoutMs, 4_500_000, "HARD must be 75 min (== PIPELINE_TIMEOUT_MS)");
+  assert.equal(d.jobWatchdogMs, 4_800_000, "WATCHDOG must be 80 min (75 + 5 margin)");
+  assert.equal(d.clampedWatchdog, true);
+  // Minutes, for human sanity: 72 / 75 / 80.
+  assert.equal(d.pipelineDeadlineMs / 60000, 72);
+  assert.equal(d.pipelineHardTimeoutMs / 60000, 75);
+  assert.equal(d.jobWatchdogMs / 60000, 80);
+  assert.doesNotThrow(() => assertDeadlineOrdering(d));
+});
+
 test("an explicit watchdog ABOVE the hard backstop is honoured (not clamped)", () => {
   const d = resolveDeadlines({
     PIPELINE_DEADLINE_MS: "4200000", // 70 min → hard 73 min
