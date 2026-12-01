@@ -194,11 +194,29 @@ let flushing = false;
 let pool: import("pg").Pool | null = null;
 let shutdownHooked = false;
 let closed = false;
+
+// LEDGER INTEGRITY: a failed flush must never be silent. This module-level counter
+// increments on every flush failure and is exposed via getPaidCallFlushFailureCount()
+// so monitoring / tests can observe dropped cost-ledger writes instead of them
+// vanishing into a swallowed catch.
+let flushFailureCount = 0;
+/** Observable count of paid-call flush failures since process start (ledger integrity). */
+export function getPaidCallFlushFailureCount(): number {
+  return flushFailureCount;
+}
+
+// Test-only seams (ledger integrity): inject a failing pool and drive one flush so a
+// write failure can be exercised deterministically without a live DB.
+let poolOverrideForTests: import("pg").Pool | null = null;
+export function __setPaidCallPoolForTests(p: import("pg").Pool | null): void { poolOverrideForTests = p; }
+export function __flushPaidCallsForTests(): Promise<void> { return flushPaidCalls(); }
+export function __resetPaidCallFlushFailureCountForTests(): void { flushFailureCount = 0; }
 // Held so closePaidCallPool() can detach the exit listener; a late beforeExit
 // would otherwise re-open the pool via flushPaidCalls().
 let onExitHook: (() => void) | null = null;
 
 async function getPool(): Promise<import("pg").Pool> {
+  if (poolOverrideForTests) return poolOverrideForTests; // ledger-integrity test seam
   if (pool) return pool;
   const pg = (await import("pg")).default;
   pool = new pg.Pool({
@@ -296,26 +314,43 @@ async function flushPaidCalls(): Promise<void> {
   flushing = true;
   const batch = buffer.splice(0, FLUSH_MAX_ROWS);
   try {
+    // Optional experiment tag (byte-stable when unset): see llm-usage flushUsage.
+    const runTag = (process.env.LLM_USAGE_TAG || "").trim() || null;
+    const cols = PAID_CALL_COLS + (runTag ? 1 : 0);
     const values: any[] = [];
     const tuples: string[] = [];
     batch.forEach((r, i) => {
-      const base = i * PAID_CALL_COLS;
-      tuples.push(`(${Array.from({ length: PAID_CALL_COLS }, (_, k) => `$${base + k + 1}`).join(",")})`);
+      const base = i * cols;
+      const ph = Array.from({ length: PAID_CALL_COLS }, (_, k) => `$${base + k + 1}`);
+      if (runTag) ph.push(`$${base + PAID_CALL_COLS + 1}`);
+      tuples.push(`(${ph.join(",")})`);
       values.push(...r);
+      if (runTag) values.push(runTag);
     });
     const p = await getPool();
-    await p.query(
-      `INSERT INTO paid_call_events
-         (request_id, call_kind, workspace_id, batch_id, job_id, company_id, framework_id,
+    const colList = runTag
+      ? `(request_id, call_kind, workspace_id, batch_id, job_id, company_id, framework_id,
           measure_id, role, stage, provider, model, endpoint,
           input_tokens, output_tokens, total_tokens, retry_count,
-          input_cost_usd, output_cost_usd, total_cost_usd, emit_ts)
+          input_cost_usd, output_cost_usd, total_cost_usd, emit_ts, run_tag)`
+      : `(request_id, call_kind, workspace_id, batch_id, job_id, company_id, framework_id,
+          measure_id, role, stage, provider, model, endpoint,
+          input_tokens, output_tokens, total_tokens, retry_count,
+          input_cost_usd, output_cost_usd, total_cost_usd, emit_ts)`;
+    await p.query(
+      `INSERT INTO paid_call_events
+         ${colList}
        VALUES ${tuples.join(",")}`,
       values
     );
   } catch (e: any) {
-    // Swallow; do NOT requeue (no hot-loop when the DB is unhappy).
-    console.warn(`[paid-call] flush failed (swallowed): ${e?.message || e}`);
+    // LEDGER INTEGRITY: never fail silently. Log an ERROR with detail AND increment
+    // the observable failure counter so a dropped cost-ledger write is visible to
+    // monitoring. We still do NOT requeue the batch (no hot-loop when the DB is
+    // unhappy) — the rows in `batch` are intentionally dropped, but the fact that a
+    // flush of `batch.length` rows failed is now recorded, not swallowed.
+    flushFailureCount++;
+    console.error(`[paid-call] flush FAILED (dropped ${batch.length} row(s); failureCount=${flushFailureCount}): ${e?.message || e}`);
   } finally {
     flushing = false;
   }

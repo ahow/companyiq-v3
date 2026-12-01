@@ -1266,6 +1266,10 @@ export async function initializeDatabase(): Promise<void> {
     await db.execute(sql`
       CREATE INDEX IF NOT EXISTS idx_llm_usage_events_company ON llm_usage_events(company_id)
     `);
+    // Optional, nullable experiment tag so EXPERIMENT spend (e.g. the retrieval
+    // paired-comparison harness) is distinguishable from production scoring spend.
+    // NULL for all normal runs; populated only when LLM_USAGE_TAG is set.
+    await db.execute(sql`ALTER TABLE llm_usage_events ADD COLUMN IF NOT EXISTS run_tag TEXT`);
 
     // ─── WP13-A: per-call cost attribution ─────────────────────────────
     // One row per PAID call (LLM completion, search provider fetch, paid
@@ -1304,6 +1308,9 @@ export async function initializeDatabase(): Promise<void> {
     await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_paid_call_events_batch ON paid_call_events(batch_id)`);
     await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_paid_call_events_request ON paid_call_events(request_id)`);
     await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_paid_call_events_measure ON paid_call_events(framework_id, measure_id)`);
+    // Optional, nullable experiment tag (see llm_usage_events.run_tag). NULL for
+    // all normal runs; populated only when LLM_USAGE_TAG is set.
+    await db.execute(sql`ALTER TABLE paid_call_events ADD COLUMN IF NOT EXISTS run_tag TEXT`);
 
     // ─── WP10: per-stage wall-clock profiler ───────────────────────────
     // One row per pipeline stage of a finished attempt-timer, PLUS one

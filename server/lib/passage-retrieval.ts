@@ -15,6 +15,7 @@ import { z1WithinDocReweightEnabled, z1ThematicBoost, z1BoilerplatePenalty,
   chunkingDeterministicEnabled, compareDocsForStableChunking,
   extractionOverlapInstrumentEnabled,
   // RETRIEVAL_PRIMARY_DISCLOSURE profile group (default OFF)
+  retrievalPrimaryDisclosureEnabled,
   rpdJunkFilterEnabled, rpdForceIncludeEnabled, rpdForceIncludePerMeasureCap,
   rpdForceIncludeChunksPerDoc, rpdRecencyPreferEnabled } from "./scoring-fix-flags.js";
 import { isJunkDoc as rpdIsJunkDoc, isPrimaryDisclosureTier as rpdIsPrimaryDisclosureTier,
@@ -1059,6 +1060,20 @@ export interface EvidencePack {
   // and inclusion/drop status, plus the blended-score gap at the budget cut.
   // Diagnostic-only; never influences scoring. Absent when rescoring is off.
   chunkRankAudit?: ChunkRankAudit;
+  // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): the ORDERED candidate chunks the
+  // profile pack builder actually selected into this pack (the real Chunk objects,
+  // not previews). Populated ONLY when retrievalPrimaryDisclosureEnabled() is true,
+  // so with the profile OFF this field is ABSENT and the serialized pack is
+  // byte-identical to before. Consumed by rescorePackWithLLM to RE-RANK the
+  // profile-built candidate set instead of rebuilding a fresh BM25 pool from
+  // combinedText. The analyzer strips this field after rescoring so it never flows
+  // into the verdict cache / DB. Non-serialized by contract.
+  profileCandidateChunks?: Chunk[];
+  // RETRIEVAL_PRIMARY_DISCLOSURE (graded-packs diagnostic): doc URLs of the chunks
+  // actually INCLUDED in the re-ranked pack, populated by rescorePackWithLLM on the
+  // profile re-rank path only. Lets the graded-packs harness detect which primary
+  // disclosures reached a graded pack. Diagnostic-only; absent when profile OFF.
+  gradedIncludedDocUrls?: string[];
 }
 
 // Task F: ordered rescore-candidate audit attached to an EvidencePack.
@@ -2688,6 +2703,17 @@ export function buildEvidencePackForMeasure(opts: {
     queryTermCount: uniqueTerms.length,
   };
 
+  // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): expose the ORDERED candidate
+  // chunk set this profile pack builder selected so rescorePackWithLLM can RE-RANK
+  // it rather than rebuilding a fresh BM25 pool from combinedText (which discarded
+  // the profile's primary-disclosure reserve / junk filter / recency). Gated by the
+  // master flag so the field is ABSENT with the profile OFF — the returned object is
+  // then byte-identical to before. These are references to the real Chunk objects in
+  // `chunks`, in selection order.
+  const profileCandidateChunks = retrievalPrimaryDisclosureEnabled()
+    ? selected.map((s) => chunks[s.idx]).filter((c): c is Chunk => Boolean(c))
+    : undefined;
+
   return {
     measureId: measure.measureId,
     text: evidenceText.trim(),
@@ -2700,6 +2726,7 @@ export function buildEvidencePackForMeasure(opts: {
     forceIncludedDocUrl,
     requiredDocPresent,
     passageDiagnostics,
+    ...(profileCandidateChunks ? { profileCandidateChunks } : {}),
   };
 }
 
