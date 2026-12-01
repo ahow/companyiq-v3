@@ -23,7 +23,7 @@ import { markBatchCompleteness } from "./lib/completeness-marker.js";
 import { detectStalledBatch } from "./lib/stalled-batch.js";
 import { STALLED_BATCH_REQUEUE } from "./lib/robustness-flags.js";
 import { isCreditAlertActive, isProxyCreditAlertActive, ProviderScoringError } from "./lib/credit-breaker.js";
-import { hasAnyLiveScoringProvider } from "./lib/ai-providers.js";
+import { hasAnyLiveScoringProvider, assertNoFallbackSafe } from "./lib/ai-providers.js";
 import {
   classifyProviderError,
   pauseProvider,
@@ -2058,6 +2058,13 @@ async function teardownWorker(): Promise<void> {
 }
 
 export async function startWorker(workerId?: string): Promise<Worker> {
+  // Prod guard (ItemB): refuse to start if EXPERIMENT_NO_FALLBACK is set in a
+  // production/Railway runtime. EXPERIMENT_NO_FALLBACK disables provider fallback
+  // (a stage failure aborts the company rather than being graded by a substitute)
+  // — an offline-experiment control that would abort real scoring jobs on any
+  // transient provider blip. Mirrors assertMockModeSafe(). Throws before any
+  // Worker/queue is created so a misconfigured deploy fails loud at startup.
+  assertNoFallbackSafe();
   // If a start is already in progress, don't create a second Worker; return the
   // current one. This makes concurrent/overlapping startWorker() calls safe.
   if (workerStarting) { return worker as Worker; }
