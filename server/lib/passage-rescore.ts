@@ -26,6 +26,11 @@
 import { createHash } from "crypto";
 import { buildBM25Index, bm25Score, chunkDocuments, tokenize, type Chunk, type EvidencePack, type BM25Index, type ChunkRankAudit, type ChunkRankAuditEntry } from "./passage-retrieval.js";
 import type { FrameworkMeasure } from "../../shared/schema.js";
+// RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): flags + primary-disclosure helpers.
+// All new behaviour below is gated behind retrievalPrimaryDisclosureEnabled(); with
+// the profile OFF the pre-existing combinedText-rebuild path runs unchanged.
+import { retrievalPrimaryDisclosureEnabled, rpdForceIncludePerMeasureCap, rpdForceIncludeChunksPerDoc } from "./scoring-fix-flags.js";
+import { isJunkDoc as rpdIsJunkDoc, isPrimaryDisclosureTier as rpdIsPrimaryDisclosureTier } from "../../shared/retrieval-primary-disclosure.js";
 
 // I70: default flipped from opt-in to opt-out. Batch 1114 vs primary-source
 // truth baseline (25 companies × 34 measures = 850 cells, 2026-08-24) showed
@@ -218,7 +223,12 @@ async function scoreCandidatesWithLLM(measure: FrameworkMeasure, candidates: Can
 
 // I71 helper: reconstruct full-document texts from chunks, filter to topic-primary
 // docs under FULL_DOC_MAX_CHARS. Returns Map<docIndex, {url, text, len}>.
-function buildSmallTopicPrimaryFullDocs(chunks: Chunk[], topicPrimaryDocUrls: string[] | undefined): Map<number, { url: string; text: string; len: number }> {
+// `liftPrimaryCap` (RETRIEVAL_PRIMARY_DISCLOSURE): when true, documents identified
+// as PRIMARY disclosures (annual report / URD / 10-K/20-F / proxy / filing host,
+// via isPrimaryDisclosureTier) are NOT subject to the FULL_DOC_MAX_CHARS ceiling —
+// a primary disclosure may legitimately exceed 40k chars. Non-primary docs keep the
+// 40k cap. Defaults false, so with the profile OFF behaviour is byte-identical.
+function buildSmallTopicPrimaryFullDocs(chunks: Chunk[], topicPrimaryDocUrls: string[] | undefined, liftPrimaryCap: boolean = false): Map<number, { url: string; text: string; len: number }> {
   const out = new Map<number, { url: string; text: string; len: number }>();
   if (!FULL_DOC_ENABLED) return out;
   if (!topicPrimaryDocUrls || topicPrimaryDocUrls.length === 0) return out;
@@ -238,7 +248,10 @@ function buildSmallTopicPrimaryFullDocs(chunks: Chunk[], topicPrimaryDocUrls: st
   for (const [docIndex, docChunks] of byDoc) {
     docChunks.sort((a, b) => (a.seqInDoc ?? 0) - (b.seqInDoc ?? 0));
     const text = docChunks.map(c => c.text).join("\n\n");
-    if (text.length <= FULL_DOC_MAX_CHARS && text.length > 0) {
+    if (text.length === 0) continue;
+    // RETRIEVAL_PRIMARY_DISCLOSURE: lift the per-doc ceiling for primary disclosures.
+    const isPrimary = liftPrimaryCap && rpdIsPrimaryDisclosureTier(docChunks[0].docUrl, docChunks[0].docTitle);
+    if (isPrimary || text.length <= FULL_DOC_MAX_CHARS) {
       out.set(docIndex, { url: docChunks[0].docUrl || "", text, len: text.length });
     }
   }
@@ -263,18 +276,46 @@ export async function rescorePackWithLLM(
   budgetChars: number = RESCORE_DEFAULT_BUDGET_CHARS,
   budgetChunks: number = RESCORE_DEFAULT_BUDGET_CHUNKS,
   topicPrimaryDocUrls?: string[],
+  // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): the ORDERED candidate chunks the
+  // profile pack builder already selected for THIS measure (with its primary-
+  // disclosure reserve / junk filter / recency). When present AND the profile is ON,
+  // we RE-RANK these candidates instead of rebuilding a fresh BM25 pool from
+  // combinedText. Absent OR profile OFF → the pre-existing combinedText path runs
+  // unchanged (byte-identical).
+  profileCandidates?: Chunk[],
 ): Promise<EvidencePack> {
   if (!RESCORE_ENABLED) return pack;
   if (!pack.text || pack.text.length === 0) return pack;
 
-  // Recompute chunks and BM25 index over the same corpus the original pack was
-  // built from. This is idempotent; the sync builder already did this work but
-  // did not expose the full candidate pool.
-  const chunks = chunkDocuments(combinedText);
-  if (chunks.length === 0) return pack;
+  // RETRIEVAL_PRIMARY_DISCLOSURE: re-rank the profile-built candidate set rather
+  // than rebuilding from combinedText. Only taken when the master flag is ON AND
+  // the profile builder supplied its candidates. Everything else is the literal
+  // pre-existing path below.
+  const useProfileRerank = retrievalPrimaryDisclosureEnabled() && Array.isArray(profileCandidates) && profileCandidates.length > 0;
 
-  const bm25 = buildBM25Index(chunks.map(c => c.text));
-  const candidates = selectTopBM25Candidates(chunks, bm25, measure, RESCORE_CANDIDATES);
+  let chunks: Chunk[];
+  let candidates: Candidate[];
+  if (useProfileRerank) {
+    // Re-rank the candidates the profile pack builder selected. Keep the junk
+    // filter applied (defensive — the profile builder already drops junk, but a
+    // candidate list threaded in from elsewhere must not re-admit junk docs).
+    const filtered = profileCandidates!.filter(c => !rpdIsJunkDoc(c.docUrl, c.docTitle));
+    chunks = filtered.length > 0 ? filtered : profileCandidates!;
+    if (chunks.length === 0) return pack;
+    const bm25 = buildBM25Index(chunks.map(c => c.text));
+    // Re-rank the WHOLE profile candidate set (already bounded by the builder's
+    // topK); do not re-slice to RESCORE_CANDIDATES — the selection was the point.
+    candidates = selectTopBM25Candidates(chunks, bm25, measure, chunks.length);
+  } else {
+    // Recompute chunks and BM25 index over the same corpus the original pack was
+    // built from. This is idempotent; the sync builder already did this work but
+    // did not expose the full candidate pool.
+    chunks = chunkDocuments(combinedText);
+    if (chunks.length === 0) return pack;
+
+    const bm25 = buildBM25Index(chunks.map(c => c.text));
+    candidates = selectTopBM25Candidates(chunks, bm25, measure, RESCORE_CANDIDATES);
+  }
   if (candidates.length === 0) return pack;
 
   // Score candidates with LLM
@@ -292,7 +333,7 @@ export async function rescorePackWithLLM(
 
   // Blend scores. Candidates without an LLM score fall back to BM25 (weight 1.0
   // implicitly, since they can't win any LLM signal).
-  const blended = candidates.map((c, i) => {
+  let blended = candidates.map((c, i) => {
     const bm = (c as any).bm25Norm as number;
     const llm = llmScores.get(i);
     const final = llm !== undefined
@@ -305,11 +346,41 @@ export async function rescorePackWithLLM(
   // seqInDoc/idx) so equal blended scores never depend on input array order.
   blended.sort((a, b) => (b.final - a.final) || compareStableByChunk(a.c, b.c));
 
+  // RETRIEVAL_PRIMARY_DISCLOSURE: PRIMARY-DOCUMENT RESERVE applied AFTER re-ranking.
+  // Once the LLM re-rank order is known, guarantee that primary-disclosure passages
+  // get reserved slots at the front of the composition order so a definitive annual
+  // report / URD / filing passage can never be crowded out of the pack by keyword-
+  // dense non-primary chunks. Bounded by the same reserve caps as the B2(b)
+  // force-include (RESERVE_CAP total, RESERVE_PER_DOC per document). Only runs on
+  // the profile re-rank path — with the profile OFF `blended` is untouched.
+  if (useProfileRerank) {
+    const reserveCap = rpdForceIncludePerMeasureCap();   // default 4
+    const perDocCap = rpdForceIncludeChunksPerDoc();     // default 2
+    if (reserveCap > 0) {
+      const reserved: typeof blended = [];
+      const reservedPerDoc = new Map<number, number>();
+      for (const b of blended) { // blended is already in re-ranked (score desc) order
+        if (reserved.length >= reserveCap) break;
+        if (!rpdIsPrimaryDisclosureTier(b.c.chunk.docUrl, b.c.chunk.docTitle)) continue;
+        const doc = b.c.chunk.docIndex;
+        if ((reservedPerDoc.get(doc) || 0) >= perDocCap) continue;
+        reserved.push(b);
+        reservedPerDoc.set(doc, (reservedPerDoc.get(doc) || 0) + 1);
+      }
+      if (reserved.length > 0) {
+        const reservedSet = new Set(reserved);
+        // Primary-disclosure passages first (in their re-ranked order), then the
+        // remaining candidates in their re-ranked order.
+        blended = [...reserved, ...blended.filter(b => !reservedSet.has(b))];
+      }
+    }
+  }
+
   // I71: Full-document access for small topic-primary docs. Rank candidate TP
   // docs by the max LLM score of any of their chunks in the candidate pool —
   // this gives us a per-doc evidentiary-relevance signal. Include up to
   // FULL_DOC_MAX_PER_MEASURE of the top-ranked ones as full-text.
-  const fullDocs = buildSmallTopicPrimaryFullDocs(chunks, topicPrimaryDocUrls);
+  const fullDocs = buildSmallTopicPrimaryFullDocs(chunks, topicPrimaryDocUrls, useProfileRerank);
   const perDocMaxLLM = new Map<number, number>(); // docIndex -> best LLM score seen
   const perDocMaxBlended = new Map<number, number>(); // docIndex -> best blended score seen
   for (const b of blended) {
@@ -340,6 +411,12 @@ export async function rescorePackWithLLM(
   const fullyIncludedDocs = new Set<number>();
   const MAX_PER_DOC = 5; // matches the sync builder's default cap
 
+  // RETRIEVAL_PRIMARY_DISCLOSURE (graded-packs diagnostic): track the doc URLs of
+  // every chunk/full-doc actually INCLUDED in the re-ranked pack, so the graded-packs
+  // harness can detect which primary disclosures reached the pack. Populated on the
+  // profile re-rank path only (attached to the returned pack iff useProfileRerank).
+  const includedDocUrls = new Set<string>();
+
   let fullDocsIncluded = 0;
   for (const fd of fullDocsRanked) {
     if (text.length + fd.info.len > budgetChars) continue;
@@ -348,6 +425,7 @@ export async function rescorePackWithLLM(
     fullyIncludedDocs.add(fd.docIndex);
     perDocCount.set(fd.docIndex, MAX_PER_DOC); // block further additions from this doc
     fullDocsIncluded++;
+    if (fd.info.url) includedDocUrls.add(fd.info.url);
   }
 
   // Task F: record an ordered audit of ALL rescored candidates (included AND
@@ -380,6 +458,7 @@ export async function rescorePackWithLLM(
       chunkCount++;
       perDocCount.set(doc, (perDocCount.get(doc) || 0) + 1);
       included = true;
+      if (b.c.chunk.docUrl) includedDocUrls.add(b.c.chunk.docUrl);
     }
 
     if (included) lastIncludedBlended = b.final;
@@ -427,6 +506,9 @@ export async function rescorePackWithLLM(
     chunkCount,
     totalChars: text.length,
     chunkRankAudit, // Task F: attach the per-measure near-cutoff audit
+    // RETRIEVAL_PRIMARY_DISCLOSURE (graded-packs diagnostic): included doc URLs,
+    // profile re-rank path only. Absent otherwise so OFF output is unchanged.
+    ...(useProfileRerank ? { gradedIncludedDocUrls: Array.from(includedDocUrls) } : {}),
     // Preserve fingerprint eligibility semantics of the original pack
   };
 }
@@ -441,6 +523,11 @@ export async function rescorePacksForCategory(
   budgetChars: number = RESCORE_DEFAULT_BUDGET_CHARS,
   budgetChunks: number = RESCORE_DEFAULT_BUDGET_CHUNKS,
   topicPrimaryDocUrls?: string[],
+  // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): per-measure profile-built
+  // candidate chunk sets, keyed by measureId. When present AND the profile is ON,
+  // rescorePackWithLLM re-ranks these instead of rebuilding from combinedText.
+  // Absent OR profile OFF → the pre-existing path runs unchanged.
+  profileCandidatesByMeasure?: Map<string, Chunk[]>,
 ): Promise<EvidencePack[]> {
   if (!RESCORE_ENABLED) return packs;
   if (packs.length === 0 || measures.length === 0) return packs;
@@ -451,7 +538,8 @@ export async function rescorePacksForCategory(
     const m = measureById.get(pack.measureId);
     if (!m) return pack;
     try {
-      return await rescorePackWithLLM(pack, m, combinedText, budgetChars, budgetChunks, topicPrimaryDocUrls);
+      const profileCandidates = profileCandidatesByMeasure?.get(pack.measureId);
+      return await rescorePackWithLLM(pack, m, combinedText, budgetChars, budgetChunks, topicPrimaryDocUrls, profileCandidates);
     } catch (err: any) {
       console.warn(`[llm-rescore] measure ${pack.measureId} rescoring failed (${err?.message || err}); keeping original pack`);
       return pack;
