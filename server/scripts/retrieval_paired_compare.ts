@@ -214,18 +214,25 @@ async function main() {
   } else {
     const r = await db.execute(sql`
       WITH completed_batches AS (
+        -- fw26 batches whose run fell in the window. Batch-level status is NOT
+        -- filtered: a batch can be marked 'cancelled' while individual company
+        -- jobs inside it completed and produced a frozen fed corpus (batch_corpus).
+        -- Those completed jobs are legitimate production scorings and belong in the
+        -- universe; the job-level status filter below is what guarantees fidelity.
         SELECT br.id AS batch_id, br.completed_at
         FROM batch_runs br
         WHERE br.framework_id = ${FRAMEWORK_ID}
-          AND br.status = 'completed'
           AND br.completed_at IS NOT NULL
           AND br.completed_at > now() - (${COMPLETED_WINDOW_DAYS} || ' days')::interval
       ),
       anchor AS (
+        -- Anchor each company to the LATEST batch in which ITS OWN job completed
+        -- (greatest completed_at, tie-break greatest id). j.status='completed'
+        -- excludes that company's cancelled/failed jobs from anchoring.
         SELECT j.company_id AS company_id,
                (ARRAY_AGG(cb.batch_id ORDER BY cb.completed_at DESC, cb.batch_id DESC))[1] AS batch_id
         FROM completed_batches cb
-        JOIN analysis_jobs j ON j.batch_id = cb.batch_id
+        JOIN analysis_jobs j ON j.batch_id = cb.batch_id AND j.status = 'completed'
         GROUP BY j.company_id
       )
       SELECT c.id AS id, c.name AS name, a.batch_id AS batch_id
