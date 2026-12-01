@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isVisibleResult, selectLatestVisiblePerFramework } from "./results-visibility.js";
+import { isVisibleResult, selectLatestVisiblePerFramework, isTerminalNonCompletedStatus, RECOVERED_ACCEPTANCE_STATE } from "./results-visibility.js";
 
 const FW = 21;
 
@@ -56,4 +56,45 @@ test("isVisibleResult predicate: only completed batch AND non-rejected row passe
   assert.equal(isVisibleResult({ acceptanceState: "pending", batchStatus: "cancelled" }), false);
   assert.equal(isVisibleResult({ acceptanceState: "pending", batchStatus: "failed" }), false);
   assert.equal(isVisibleResult({ acceptanceState: "pending", batchStatus: null }), false);
+});
+
+// ── NULL batch_id semantics ────────────────────────────────────────────────────
+// A row NOT tied to any batch (batch_id IS NULL) cannot be a snapshot of a
+// non-completed batch, so it stays VISIBLE. This guards the SQL mirror, where a
+// bare `batch_id IN (…)` would drop NULL rows because `NULL IN (…)` is UNKNOWN.
+test("NULL batch_id row is VISIBLE (not tied to any batch), regardless of batchStatus", () => {
+  assert.equal(isVisibleResult({ acceptanceState: "pending", batchId: null, batchStatus: null }), true);
+  assert.equal(isVisibleResult({ acceptanceState: "accepted", batchId: null, batchStatus: null }), true);
+  // but a NULL-batch row that is itself rejected/recovered is still hidden
+  assert.equal(isVisibleResult({ acceptanceState: "rejected", batchId: null, batchStatus: null }), false);
+  assert.equal(isVisibleResult({ acceptanceState: RECOVERED_ACCEPTANCE_STATE, batchId: null, batchStatus: null }), false);
+});
+
+test("NULL-batch snapshot is selected as latest-visible when newest for its framework", () => {
+  const nullBatchNewest = { id: 1001, frameworkId: FW, createdAt: "2026-11-30T00:00:00Z", acceptanceState: "pending", batchId: null, batchStatus: null };
+  const selected = selectLatestVisiblePerFramework([olderCompleted, nullBatchNewest]);
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].id, 1001, "a NULL-batch row must be eligible for selection, not silently dropped");
+});
+
+// ── 'recovered' acceptance_state (admin recover-results on a terminal batch) ─────
+test("a 'recovered' snapshot is HIDDEN even if its batch shows completed", () => {
+  assert.equal(isVisibleResult({ acceptanceState: RECOVERED_ACCEPTANCE_STATE, batchStatus: "completed" }), false);
+  assert.equal(isVisibleResult({ acceptanceState: RECOVERED_ACCEPTANCE_STATE, batchStatus: "cancelled" }), false);
+});
+
+test("a newer 'recovered' snapshot never masquerades as the latest completed result", () => {
+  const newerRecovered = { id: 880, frameworkId: FW, createdAt: "2026-11-25T00:00:00Z", acceptanceState: RECOVERED_ACCEPTANCE_STATE, batchStatus: "cancelled" };
+  const selected = selectLatestVisiblePerFramework([newerRecovered, olderCompleted]);
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].id, 862, "recovered-from-terminal snapshot is excluded; older completed one wins");
+});
+
+// ── terminal-status classifier used by recover-results to decide marking ─────────
+test("isTerminalNonCompletedStatus: completed=false; cancelled/failed/null=true", () => {
+  assert.equal(isTerminalNonCompletedStatus("completed"), false);
+  assert.equal(isTerminalNonCompletedStatus("cancelled"), true);
+  assert.equal(isTerminalNonCompletedStatus("failed"), true);
+  assert.equal(isTerminalNonCompletedStatus(null), true);
+  assert.equal(isTerminalNonCompletedStatus(undefined), true);
 });

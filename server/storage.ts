@@ -1,5 +1,5 @@
 import { db } from "./db.js";
-import { eq, ne, and, sql, desc, asc, inArray, isNull } from "drizzle-orm";
+import { eq, ne, and, or, sql, desc, asc, inArray, notInArray, isNull } from "drizzle-orm";
 import * as schema from "../shared/schema.js";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
@@ -3825,13 +3825,28 @@ export async function saveAnalysisResults(data: {
 //
 // When `visibleOnly` is requested, a snapshot is eligible to be shown (and so to
 // be picked as the "latest" for its framework by the Results page / exports) only
-// when BOTH hold:
+// when ALL hold:
 //   (a) its own acceptance_state is NOT 'rejected', AND
-//   (b) it belongs to a batch_runs row whose status = 'completed'.
+//   (b) its own acceptance_state is NOT 'recovered' (admin-recovered-from-terminal
+//       snapshots are kept distinguishable and are NOT surfaced as if genuinely
+//       completed — see the recover-results endpoint), AND
+//   (c) it is either not tied to any batch (batch_id IS NULL) OR belongs to a
+//       batch_runs row whose status = 'completed'.
 // This excludes snapshots written for a batch that never legitimately completed —
 // e.g. a CANCELLED batch whose snapshot was later rebuilt via the admin
 // recover-results path (the INSERT path does not check batch_runs.status, so such
 // rows do land in analysis_results; see batch 2270 → results 864/869).
+//
+// NULL batch_id semantics: a row with batch_id IS NULL is NOT tied to any batch,
+// so it cannot be "a snapshot of a non-completed batch" — the exact thing this
+// filter removes. It is therefore kept VISIBLE (legacy / manually-created
+// snapshots must not silently vanish). NOTE: a plain `inArray(batch_id, …)`
+// compiles to `batch_id IN (…)`, and SQL evaluates `NULL IN (…)` as UNKNOWN →
+// the row is dropped. We add an explicit `batch_id IS NULL` disjunct so such
+// rows survive. (Current prod has 0 NULL-batch_id rows and the column is NOT
+// NULL, so this is a latent-correctness / defensive guard, not a live row-count
+// change — but it keeps the predicate correct for legacy/other environments and
+// any future nullable state.)
 //
 // The filter is OPT-IN (default off) so it changes ONLY the display/export
 // selection. Internal callers (worker.ts saveBatchSnapshot idempotency check,
@@ -3844,16 +3859,44 @@ function visibleAnalysisResultsWhere(workspaceId: number, visibleOnly: boolean) 
   if (!visibleOnly) return base;
   return and(
     base,
-    ne(schema.analysisResults.acceptanceState, "rejected"),
-    inArray(
-      schema.analysisResults.batchId,
-      db.select({ id: schema.batchRuns.id }).from(schema.batchRuns).where(eq(schema.batchRuns.status, "completed")),
+    // Hide operator/QA-rejected AND admin-recovered-from-terminal snapshots.
+    notInArray(schema.analysisResults.acceptanceState, ["rejected", "recovered"]),
+    // Keep NULL-batch_id rows (not tied to any batch) visible; otherwise require a
+    // completed batch. `NULL IN (…)` is UNKNOWN in SQL, so the explicit isNull
+    // disjunct is required or NULL-batch rows would be wrongly dropped.
+    or(
+      isNull(schema.analysisResults.batchId),
+      inArray(
+        schema.analysisResults.batchId,
+        db.select({ id: schema.batchRuns.id }).from(schema.batchRuns).where(eq(schema.batchRuns.status, "completed")),
+      ),
     ),
   );
 }
 
 export async function getAnalysisResults(workspaceId: number, opts: { visibleOnly?: boolean } = {}) {
   return db.select().from(schema.analysisResults).where(visibleAnalysisResultsWhere(workspaceId, opts.visibleOnly ?? false)).orderBy(desc(schema.analysisResults.createdAt));
+}
+
+// Mark the analysis_results snapshot(s) of a given batch as 'recovered' — used by
+// the admin recover-results endpoint when it rebuilds the snapshot of a terminal,
+// non-completed (e.g. CANCELLED) batch. The marker keeps these rows distinguishable
+// from genuinely completed results and (via visibleAnalysisResultsWhere) hidden
+// from the default display/export selection. Accepted immutable snapshots are left
+// alone so a deliberately accepted result is never silently demoted. Returns the
+// number of rows updated.
+export async function markAnalysisResultsRecovered(batchId: number, workspaceId: number): Promise<number> {
+  // Raw SQL (mirrors the accept/reject update sites) to sidestep the drizzle
+  // .set() typing quirk affecting analysis_results in this codebase.
+  const r = await db.execute(sql`
+    UPDATE analysis_results
+       SET acceptance_state = 'recovered'
+     WHERE batch_id = ${batchId}
+       AND workspace_id = ${workspaceId}
+       AND acceptance_state <> 'accepted'
+    RETURNING id
+  `);
+  return (r.rows as any[]).length;
 }
 
 // Metadata-only list (excludes the potentially huge results_data JSONB) so the

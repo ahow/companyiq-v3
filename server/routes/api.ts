@@ -11,6 +11,7 @@ import { markJobAborted } from "../cancellation.js";
 // other surfaces (PU01 / CV07). At the default `passthrough` this is a no-op.
 import { toPublicationView, resolvePublicationPolicy } from "../lib/truthful-publication.js";
 import { cancelTrace } from "../lib/runtime-diag.js";
+import { isTerminalNonCompletedStatus } from "../lib/results-visibility.js";
 import {
   getAllPausedProviders,
   buildOperationalStatus,
@@ -2071,19 +2072,57 @@ apiRouter.post("/batch/review/finalize", async (req: Request, res: Response) => 
 // same save path as a normal finalisation, so the Results page shows it.
 apiRouter.post("/batch/:batchId/recover-results", async (req: Request, res: Response) => {
   try {
-    const { workspaceId } = getSessionContext(req);
+    const { workspaceId, userId } = getSessionContext(req);
     const batchId = parseInt(String(req.params.batchId), 10);
     if (!Number.isFinite(batchId)) return res.status(400).json({ error: "Invalid batchId." });
     const batch = await storage.getBatchRunById(batchId, workspaceId);
     if (!batch) return res.status(404).json({ error: "Batch not found in this workspace." });
+    // Capture caller identity (admin user id + email) for the audit record.
+    const caller = await storage.getUserById(userId).catch(() => null);
+    const callerEmail = (caller as any)?.email ?? null;
+    const batchStatusBefore = batch.status ?? null;
     // Explicit admin recovery: may rebuild the snapshot of a terminal (e.g.
     // cancelled) batch, but never flips a cancelled batch to completed.
     await finalizeBatchAndSave(batch.id, batch.frameworkId, workspaceId, batch.listId ?? undefined, { adminRecoverTerminal: true });
+    // If this batch is terminal but NOT a legitimate completion (e.g. cancelled),
+    // mark the rebuilt snapshot(s) 'recovered' so they stay distinguishable from
+    // genuinely completed results and are hidden by the visibleOnly filter.
+    let recoveredRows = 0;
+    const markedRecovered = isTerminalNonCompletedStatus(batchStatusBefore);
+    if (markedRecovered) {
+      recoveredRows = await storage.markAnalysisResultsRecovered(batchId, workspaceId);
+    }
     // Look up the snapshot by batchId (the durable upsert ensures batchId is current)
     const saved = await storage.getAnalysisResults(workspaceId);
     const row = saved.find((r: any) => r.batchId === batchId);
     // Also check batch_runs for artifact and acceptance state
     const batchAfter = await storage.getBatchRunById(batchId, workspaceId);
+    // Audit: WHO ran recover-results, WHEN, and the OUTCOME. Written to the
+    // existing reliability audit trail (reliabilityAuditEvents). Non-fatal.
+    try {
+      await storage.recordReliabilityAuditEvent({
+        workspaceId,
+        batchId,
+        artifactId: batchAfter?.artifactId ?? null,
+        eventType: "admin_recover_results",
+        fromState: batchStatusBefore,
+        toState: batchAfter?.status ?? null,
+        reason: `Admin recover-results by user ${userId}${callerEmail ? ` (${callerEmail})` : ""}: snapshot ${row ? "saved" : "not saved"}` +
+          `${markedRecovered ? `, marked recovered (${recoveredRows} row(s))` : ""}.`,
+        metadata: {
+          callerUserId: userId,
+          callerEmail,
+          batchStatusBefore,
+          snapshotSaved: !!row,
+          companiesCount: row?.companiesCount ?? null,
+          markedRecovered,
+          recoveredRows,
+          at: new Date().toISOString(),
+        },
+      });
+    } catch (auditErr: any) {
+      console.warn(`[recover-results] audit write failed (non-fatal): ${auditErr?.message || auditErr}`);
+    }
     res.json({
       success: true,
       batchId,
@@ -2093,6 +2132,8 @@ apiRouter.post("/batch/:batchId/recover-results", async (req: Request, res: Resp
       acceptanceState: batchAfter?.acceptanceState ?? null,
       artifactId: batchAfter?.artifactId ?? null,
       snapshotSaved: !!(batchAfter as any)?.snapshotSaved,
+      markedRecovered,
+      recoveredRows,
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });

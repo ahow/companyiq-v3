@@ -2,9 +2,18 @@
  * Canonical "is this Results snapshot allowed to be DISPLAYED / EXPORTED?" rule,
  * and the latest-per-framework selection built on top of it.
  *
- * A snapshot row is visible only when BOTH hold:
+ * A snapshot row is visible only when ALL hold:
  *   (a) its own acceptance_state is NOT 'rejected', AND
- *   (b) it belongs to a batch whose batch_runs.status = 'completed'.
+ *   (b) its own acceptance_state is NOT 'recovered' (admin-recovered-from-terminal
+ *       snapshots are kept distinguishable and must NOT masquerade as completed),
+ *       AND
+ *   (c) it is NOT tied to a batch (batch_id IS NULL) OR belongs to a batch whose
+ *       batch_runs.status = 'completed'.
+ *
+ * NULL batch_id: a row not tied to any batch cannot be "a snapshot of a
+ * non-completed batch" (the thing this filter removes), so it stays visible. In
+ * SQL the mirror uses an explicit `batch_id IS NULL` disjunct because
+ * `NULL IN (…completed ids…)` evaluates to UNKNOWN and would wrongly drop the row.
  *
  * This is the pure, identity-agnostic source of truth for the rule. The hot path
  * in server/storage.ts (visibleAnalysisResultsWhere) applies the SAME predicate
@@ -18,16 +27,30 @@
  * so without this filter it would be picked as "latest" and shown/exported.
  */
 
+/** acceptance_state values that hide a snapshot from display/export. */
+export const HIDDEN_ACCEPTANCE_STATES = ["rejected", "recovered"] as const;
+
 export interface ResultVisibilityRow {
   /** acceptance_state of the analysis_results row itself. */
   acceptanceState?: string | null;
-  /** status of the batch_runs row this snapshot belongs to. */
+  /** batch_id of the analysis_results row (null when not tied to any batch). */
+  batchId?: number | null;
+  /** status of the batch_runs row this snapshot belongs to (null when no batch). */
   batchStatus?: string | null;
 }
 
-/** True when a snapshot may be shown/exported (completed batch, not rejected). */
+/**
+ * True when a snapshot may be shown/exported:
+ *   acceptance_state ∉ {rejected, recovered}, AND
+ *   (batch_id IS NULL  OR  its batch completed).
+ */
 export function isVisibleResult(row: ResultVisibilityRow): boolean {
-  return row.acceptanceState !== "rejected" && row.batchStatus === "completed";
+  if (row.acceptanceState != null && (HIDDEN_ACCEPTANCE_STATES as readonly string[]).includes(row.acceptanceState)) {
+    return false;
+  }
+  // Not tied to any batch → cannot be a non-completed-batch snapshot → visible.
+  if (row.batchId === null) return true;
+  return row.batchStatus === "completed";
 }
 
 export interface FrameworkResultRow extends ResultVisibilityRow {
@@ -55,4 +78,21 @@ export function selectLatestVisiblePerFramework<T extends FrameworkResultRow>(ro
     }
   }
   return [...latest.values()];
+}
+
+/** acceptance_state marker written to snapshots rebuilt by the admin
+ *  recover-results endpoint for a terminal, non-completed batch. Kept distinct
+ *  from 'accepted'/'pending' so these rows never masquerade as genuinely
+ *  completed results, and hidden by isVisibleResult above. */
+export const RECOVERED_ACCEPTANCE_STATE = "recovered";
+
+/**
+ * True when a batch_runs.status is terminal but NOT a legitimate completion —
+ * i.e. a snapshot rebuilt by admin recover-results for such a batch should be
+ * marked RECOVERED_ACCEPTANCE_STATE rather than left looking completed.
+ * 'completed' → false (a normal finalisation, leave acceptance_state as-is).
+ */
+export function isTerminalNonCompletedStatus(status?: string | null): boolean {
+  if (!status) return true; // unknown/missing status is treated as not-completed
+  return status !== "completed";
 }
