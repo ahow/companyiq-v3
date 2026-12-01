@@ -2876,6 +2876,71 @@ export function buildEvidencePacksForCategory(opts: {
 }
 
 /**
+ * R4 (empty-corpus signal) — non-BM25 "use full text for all measures" backfill
+ * pack builder.
+ *
+ * When BM25 retrieval is disabled (settings.useBm25Retrieval === false) the analyzer
+ * builds one evidence pack per measure directly from a slice of the combined corpus,
+ * OUTSIDE buildEvidencePacksForCategory. That path historically carried NO
+ * passageDiagnostics, so an effectively empty corpus reaching scoring through it left
+ * the run-level R4 accumulator (which keys on passageDiagnostics.emptyCorpus) at zero
+ * empty packs — and analysis.emptyCorpus.isEmpty wrongly stayed false, suppressing the
+ * loud signal and the zero-corpus auto-rerun.
+ *
+ * This helper mirrors the sentinel contract of the BM25 path: when the corpus is
+ * effectively empty (no text after trim, or the chunker yields zero chunks) it attaches
+ * the same machine-readable { emptyCorpus: true, emptyCorpusReason } diagnostic the
+ * zero-chunk sentinel path emits. Gated by the SAME LOUD_EMPTY_CORPUS default-on flag
+ * (passed in as loudEmptyCorpusEnabled); when off, packs are built exactly as before
+ * (no passageDiagnostics), so behaviour is byte-identical to the pre-R4 path.
+ *
+ * Exported (and pure) so the empty-corpus signalling on this backfill path is
+ * unit-testable without driving the whole analyzer.
+ */
+export function buildNonBm25EvidencePacks(
+  measures: Array<{ measureId: string }>,
+  combinedText: string,
+  topicTerms: string[],
+  loudEmptyCorpusEnabled: boolean,
+): Array<{
+  measureId: string;
+  text: string;
+  topicHits: number;
+  passageDiagnostics?: {
+    topChunks: never[];
+    docBreakdown: never[];
+    queryTermCount: number;
+    emptyCorpus: boolean;
+    emptyCorpusReason: string;
+  };
+}> {
+  const fullSlice = combinedText.slice(0, 10000);
+  const sliceHits = computeCorpusTopicStats(fullSlice, topicTerms).topicHits;
+  // Effectively empty ⇔ no text after trim, OR the chunker produces zero chunks (the
+  // same two conditions buildEvidencePacksForCategory treats as an empty corpus).
+  const noText = combinedText.trim().length === 0;
+  const isEmptyCorpus =
+    loudEmptyCorpusEnabled && (noText || chunkDocuments(combinedText).length === 0);
+  const emptyCorpusReason = noText ? "no_corpus_text" : "chunker_yielded_zero_chunks";
+  return measures.map((m) => ({
+    measureId: m.measureId,
+    text: fullSlice,
+    topicHits: sliceHits,
+    ...(isEmptyCorpus
+      ? {
+          passageDiagnostics: {
+            topChunks: [] as never[],
+            docBreakdown: [] as never[],
+            queryTermCount: 0,
+            emptyCorpus: true,
+            emptyCorpusReason,
+          },
+        }
+      : {}),
+  }));
+}
+
+/**
  * v3j-r7 FIX (Oracle): pick the canonical annual-filing URL from the full chunk
  * set, using the SAME authoritative cover-caption discriminators and EDGAR-primary
  * + recency comparator as the upstream item1a-reserve. Returns undefined when no
