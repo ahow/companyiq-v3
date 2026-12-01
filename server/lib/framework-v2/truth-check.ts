@@ -18,6 +18,8 @@
  * document from its corpus, or the retrieval failed for that measure.
  */
 
+import { recordPaidCall } from "../paid-call-attribution.js";
+
 export interface TruthCheckInput {
   companyName: string;
   companyDomain?: string;              // if known, biases search to this domain
@@ -147,6 +149,24 @@ export async function runTruthCheck(input: TruthCheckInput): Promise<TruthCheckR
     throw new Error(`OpenRouter/Perplexity error ${resp.status}: ${text.slice(0, 500)}`);
   }
   const json: any = await resp.json();
+
+  // WP13-A ledger: this OpenRouter/Perplexity call costs money. Record ONE
+  // paid_call_events row here — after the HTTP call settled, before any return —
+  // so it is ledgered regardless of which return path (valid JSON or fallback)
+  // is taken below. Attribution (workspace/batch/company/framework) is pulled
+  // from the ambient diag/llm async contexts by recordPaidCall, exactly as the
+  // scoring paths do; cost is computed from json.usage + model. Fire-and-forget:
+  // recordPaidCall never throws and never affects truth-check's result.
+  recordPaidCall({
+    callKind: "llm",
+    provider: "openrouter",
+    model,
+    endpoint: "https://openrouter.ai/api/v1/chat/completions",
+    role: "truth-check",
+    stage: "truth-check",
+    rawUsage: json?.usage,
+  });
+
   const message = json?.choices?.[0]?.message?.content || "";
 
   // OpenRouter surfaces Perplexity/Sonar citations in `message.annotations[]`
