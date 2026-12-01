@@ -7,7 +7,40 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { partitionArmMatchedPairs, normProvider } from "./retrieval_paired_compare.js";
+import { partitionArmMatchedPairs, normProvider, armRunTag, assertValidCompanyId } from "./retrieval_paired_compare.js";
+
+// ─── Fix #1: per-arm run_tag produces DISTINCT tags ───────────────────────────
+test("armRunTag: each arm gets a distinct <base>:<arm> tag", () => {
+  const base = "experiment:retrieval_paired_compare";
+  const off = armRunTag(base, "armOff");
+  const on = armRunTag(base, "armOn");
+  const offAgain = armRunTag(base, "armOffAgain");
+  // Composed correctly off the base tag.
+  assert.equal(off, "experiment:retrieval_paired_compare:armOff");
+  assert.equal(on, "experiment:retrieval_paired_compare:armOn");
+  assert.equal(offAgain, "experiment:retrieval_paired_compare:armOffAgain");
+  // All three are DISTINCT so per-arm spend/call-counts are reconcilable.
+  assert.equal(new Set([off, on, offAgain]).size, 3, "all arm tags must be distinct");
+  // Each still carries the shared base prefix so the run is groupable.
+  for (const t of [off, on, offAgain]) assert.ok(t.startsWith(base + ":"));
+});
+
+// ─── Fix #2: company_id guard fails fast on 0 / NULL / bad ids ─────────────────
+test("assertValidCompanyId: throws on null/undefined/0/negative/non-integer", () => {
+  assert.throws(() => assertValidCompanyId(null), /invalid company_id=null/);
+  assert.throws(() => assertValidCompanyId(undefined), /invalid company_id=undefined/);
+  assert.throws(() => assertValidCompanyId(0), /invalid company_id=0/);
+  assert.throws(() => assertValidCompanyId(-5), /invalid company_id=-5/);
+  assert.throws(() => assertValidCompanyId(1.5), /invalid company_id=1\.5/);
+  assert.throws(() => assertValidCompanyId(NaN), /invalid company_id=NaN/);
+  // The guard message explains WHY (paid_call_events.company_id would be NULL/0).
+  assert.throws(() => assertValidCompanyId(0), /paid_call_events\.company_id would be NULL\/0/);
+});
+
+test("assertValidCompanyId: returns the id unchanged for a valid positive integer", () => {
+  assert.equal(assertValidCompanyId(145), 145);
+  assert.equal(assertValidCompanyId(1), 1);
+});
 
 test("normProvider: blank / undefined → unknown", () => {
   assert.equal(normProvider(undefined), "unknown");

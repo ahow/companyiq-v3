@@ -184,6 +184,32 @@ export function normProvider(v: string | undefined | null): string {
   return s ? s : "unknown";
 }
 
+// ─── Fix #1 helper: per-arm cost-ledger run_tag ───────────────────────────────
+// Compose the per-arm run_tag emitted into paid_call_events.run_tag. Keeping arms
+// under DISTINCT tags ("<base>:armOff" / ":armOn" / ":armOffAgain") lets per-arm
+// spend and call counts be reconciled unambiguously. Pure + exported for testing.
+export function armRunTag(base: string, armLabel: string): string {
+  return `${base}:${armLabel}`;
+}
+
+// ─── Fix #2 guard: fail fast on a bad company id ──────────────────────────────
+// paid_call_events.company_id MUST be the real company for every experiment call.
+// The killed resume run emitted 4694 calls with company_id=NULL/0 because the
+// harness called the analyzer with no attribution context. We now wrap every
+// scoring pass in runWithLlmContext/runWithDiagContext, but a null/0/NaN company
+// id threaded in would silently re-introduce the defect — so assert it up front
+// (per company, before any paid call) and abort rather than emit unattributable
+// spend. Throws on null/undefined/0/negative/non-integer ids.
+export function assertValidCompanyId(id: number | null | undefined): number {
+  if (id === null || id === undefined || !Number.isFinite(id) || !Number.isInteger(id) || id <= 0) {
+    throw new Error(
+      `[paired-compare] refusing to score with invalid company_id=${id === null ? "null" : id === undefined ? "undefined" : id}; ` +
+      `paid_call_events.company_id would be NULL/0. Fix company selection before running.`,
+    );
+  }
+  return id;
+}
+
 export type MismatchedPair = {
   companyId: number;
   companyName?: string;
@@ -304,7 +330,17 @@ async function main() {
   // backstop that aborts the run if any verdict-cache WRITE is attempted anyway.)
   process.env.VERDICT_CACHE_ENABLED = "0";
   // Tag every cost-ledger row this harness causes as experiment spend.
+  // NOTE: this is the BASE tag; scorePass() overrides LLM_USAGE_TAG per arm
+  // (":armOff" / ":armOn" / ":armOffAgain") so each arm's spend/call-counts are
+  // reconcilable from paid_call_events without ambiguity (fix #1).
   process.env.LLM_USAGE_TAG = LLM_USAGE_TAG;
+  // EXPERIMENT FALLBACK OFF (fix #3): each arm must be graded ONLY by its
+  // designated provider/model so OFF and ON pairs stay comparable. completeScoring
+  // honours EXPERIMENT_NO_FALLBACK: it retries the primary a bounded number of
+  // times (SCORING_PROVIDER_RETRIES) then throws instead of switching provider.
+  // We abort the company for that arm on failure rather than contaminating it.
+  process.env.EXPERIMENT_NO_FALLBACK = "1";
+  if (!process.env.SCORING_PROVIDER_RETRIES) process.env.SCORING_PROVIDER_RETRIES = "3";
 
   const { db, pool } = await import("../db.js");
   const { sql } = await import("drizzle-orm");
@@ -332,7 +368,13 @@ async function main() {
     return models.join("+");
   };
   const storage = await import("../storage.js");
-  const { loadPriceTable, lookupPrice, normalizeModelName } = await import("../lib/llm-usage.js");
+  const { loadPriceTable, lookupPrice, normalizeModelName, runWithLlmContext } = await import("../lib/llm-usage.js");
+  // Context wrappers (fix #2): paid_call_events.company_id is read by
+  // buildPaidCallRow from the ambient llm/diag contexts. Production wraps each
+  // company's scoring in runWithLlmContext + runWithDiagContext; the harness must
+  // do the same or every emitted call gets company_id=NULL (as the killed resume
+  // run did). scorePass() wraps analyzeCompanyMeasures in both.
+  const { runWithDiagContext } = await import("../lib/diag-context.js");
 
   // Price the scoring model (reuse the project's own price table — ONE source of truth).
   const priceTable = loadPriceTable();
@@ -573,23 +615,52 @@ async function main() {
 
   // One scoring pass for a profile state. Returns verdicts; retrieval labels on which
   // docs reached the pack are derived from quotes' sourceUrl.
-  async function scorePass(companyId: number, companyName: string, profileOn: boolean, docs: Awaited<ReturnType<typeof loadFrozenDocs>>) {
+  // armLabel identifies the arm for per-arm cost-ledger tagging (fix #1) and diag
+  // stage. Passes run sequentially (awaited), so mutating process.env per call and
+  // restoring it in finally cannot interleave across arms.
+  async function scorePass(
+    companyId: number,
+    companyName: string,
+    profileOn: boolean,
+    docs: Awaited<ReturnType<typeof loadFrozenDocs>>,
+    armLabel: string,
+    batchId: number,
+  ) {
+    // Fix #2: fail fast before emitting any paid call with a bad company id.
+    assertValidCompanyId(companyId);
     if (profileOn) process.env.RETRIEVAL_PRIMARY_DISCLOSURE = "1";
     else delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
-    const res = await analyzeCompanyMeasures({
-      workspaceId: WORKSPACE_ID,
-      companyName,
-      companyId,
-      documentTexts: docs.texts,
-      documentUrls: docs.urls,
-      documentTitles: docs.titles,
-      documentIds: docs.docIds,
-      framework: framework as any,
-      measures: measures as any,
-      freshScoring: true, // bypass verdict cache so OFF and ON are both recomputed
-      skipFetch: true, // frozen corpus — never re-retrieve
-    });
-    return res;
+    // Fix #1: distinct run_tag per arm so paid_call_events spend/call-counts are
+    // reconcilable per arm. Restored in finally so arms never cross-contaminate.
+    const prevTag = process.env.LLM_USAGE_TAG;
+    process.env.LLM_USAGE_TAG = armRunTag(LLM_USAGE_TAG, armLabel);
+    try {
+      // Fix #2: thread the real company id (+ workspace/framework/batch) through the
+      // ambient contexts buildPaidCallRow reads, exactly as a production run does, so
+      // every emitted paid_call_events row carries the real company_id.
+      return await runWithLlmContext(
+        { workspaceId: WORKSPACE_ID, companyId, frameworkId: FRAMEWORK_ID, batchId, callType: "scoring" },
+        () => runWithDiagContext(
+          { companyId, frameworkId: FRAMEWORK_ID, batchId, stage: `paired-compare:${armLabel}` },
+          () => analyzeCompanyMeasures({
+            workspaceId: WORKSPACE_ID,
+            companyName,
+            companyId,
+            documentTexts: docs.texts,
+            documentUrls: docs.urls,
+            documentTitles: docs.titles,
+            documentIds: docs.docIds,
+            framework: framework as any,
+            measures: measures as any,
+            freshScoring: true, // bypass verdict cache so OFF and ON are both recomputed
+            skipFetch: true, // frozen corpus — never re-retrieve
+          }),
+        ),
+      );
+    } finally {
+      if (prevTag === undefined) delete process.env.LLM_USAGE_TAG;
+      else process.env.LLM_USAGE_TAG = prevTag;
+    }
   }
 
   // ── PACK-ONLY DIAGNOSTIC (spends NO LLM budget; writes NO verdicts) ──────────
@@ -891,6 +962,10 @@ async function main() {
   let cumulativeCost = results.reduce((s, r) => s + r.projectedCostUsd, 0);
   let stoppedForBudget = false;
   let processed = 0;
+  // Fix #3: companies aborted for an arm because its designated provider failed
+  // (after bounded retries) and fallback is disabled. Recorded & excluded rather
+  // than graded by a different provider, which would break arm comparability.
+  const abortedArms: Array<{ companyId: number; companyName: string; arm: string; reason: string }> = [];
 
   for (const co of companyRows) {
     if (done.has(co.id)) continue;
@@ -908,10 +983,38 @@ async function main() {
         break;
       }
 
-      const offRes = await scorePass(co.id, co.name, false, docs);
-      const onRes = await scorePass(co.id, co.name, true, docs);
+      // Fix #3: each arm uses ONLY its designated provider (fallback disabled). If
+      // the provider fails after bounded retries, scorePass throws; we record the
+      // abort and skip the WHOLE company for the required (OFF/ON) arms, because a
+      // pair needs both arms graded by the same provider. The noise OFF-again arm is
+      // optional, so an abort there just omits the noise check for this company.
+      let offRes, onRes;
+      try {
+        offRes = await scorePass(co.id, co.name, false, docs, "armOff", co.batchId);
+      } catch (e) {
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+        abortedArms.push({ companyId: co.id, companyName: co.name, arm: "off", reason: (e as Error)?.message ?? String(e) });
+        log(`company ${co.id} ${co.name}: ABORTED arm=off (no fallback) — ${(e as Error)?.message ?? e} — excluding company`);
+        continue;
+      }
+      try {
+        onRes = await scorePass(co.id, co.name, true, docs, "armOn", co.batchId);
+      } catch (e) {
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+        abortedArms.push({ companyId: co.id, companyName: co.name, arm: "on", reason: (e as Error)?.message ?? String(e) });
+        log(`company ${co.id} ${co.name}: ABORTED arm=on (no fallback) — ${(e as Error)?.message ?? e} — excluding company`);
+        continue;
+      }
       // NOISE ARM: a SECOND independent OFF pass (profile identical to the first OFF).
-      const offAgainRes = inNoiseArm ? await scorePass(co.id, co.name, false, docs) : null;
+      let offAgainRes = null;
+      if (inNoiseArm) {
+        try {
+          offAgainRes = await scorePass(co.id, co.name, false, docs, "armOffAgain", co.batchId);
+        } catch (e) {
+          abortedArms.push({ companyId: co.id, companyName: co.name, arm: "offAgain", reason: (e as Error)?.message ?? String(e) });
+          log(`company ${co.id} ${co.name}: ABORTED arm=offAgain (no fallback) — ${(e as Error)?.message ?? e} — omitting noise check`);
+        }
+      }
       delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
 
       const off = flattenVerdicts(offRes);
@@ -1028,6 +1131,11 @@ async function main() {
     framework: FRAMEWORK_ID, companies: results.length, stoppedForBudget,
     cumulativeCostUsd: cumulativeCost, budgetUsd: BUDGET_USD, pricingModel: PRICING_MODEL,
     verdictCacheDisabled: true, ledgerTag: LLM_USAGE_TAG,
+    // Fix #3: companies excluded because a designated provider failed and fallback
+    // was disabled (EXPERIMENT_NO_FALLBACK=1). NOT graded by a substitute provider.
+    noFallback: true,
+    abortedArms,
+    abortedArmCount: abortedArms.length,
     changedByMeasure: Object.fromEntries(changedByMeasure),
     // COMPARISON INTEGRITY (s9): headline numbers are over arm-matched pairs only.
     integrity: {
@@ -1146,7 +1254,8 @@ async function main() {
   md.push("");
   md.push("## (v) Noise arm & net-of-noise change rate");
   md.push("");
-  md.push(`- verdict cache: **DISABLED** in every arm (VERDICT_CACHE_ENABLED=0); cost-ledger tag: \`${LLM_USAGE_TAG}\``);
+  md.push(`- verdict cache: **DISABLED** in every arm (VERDICT_CACHE_ENABLED=0); cost-ledger base tag: \`${LLM_USAGE_TAG}\` (per-arm tags: \`${LLM_USAGE_TAG}:armOff\` / \`:armOn\` / \`:armOffAgain\`)`);
+  md.push(`- provider fallback: **DISABLED** (EXPERIMENT_NO_FALLBACK=1); each arm graded only by its designated provider. Companies aborted on provider failure (excluded, not graded by a substitute): **${abortedArms.length}**${abortedArms.length ? ` — ${abortedArms.map((a) => `${a.companyId}/${a.arm}`).join(", ")}` : ""}`);
   md.push(`- noise arm: profile OFF run a SECOND time on **${noiseCompanies}** companies (first ${NOISE_ARM_SIZE} by id) to measure scorer nondeterminism.`);
   md.push("");
   md.push(`- **raw** ON-vs-OFF change rate (per cell): **${(rawOverallRate * 100).toFixed(2)}%**`);

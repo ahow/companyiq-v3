@@ -251,6 +251,18 @@ export function providerMockModeEnabled(): boolean {
   );
 }
 
+// ─── Experiment: disable provider fallback ───────────────────────────────────
+// When EXPERIMENT_NO_FALLBACK is set, completeScoring retries ONLY the designated
+// primary provider (bounded by SCORING_PROVIDER_RETRIES) and then throws a typed
+// ProviderScoringError instead of silently falling back to another provider. This
+// keeps paired-comparison arms comparable (an "off" vs "on" pair must be graded by
+// the SAME provider/model). OFF by default — production and normal runs are entirely
+// unaffected and keep the existing fallback behaviour.
+export function experimentNoFallbackEnabled(): boolean {
+  const v = (process.env.EXPERIMENT_NO_FALLBACK || "").trim().toLowerCase();
+  return v === "1" || v === "true";
+}
+
 // ─── ItemB part 1: refuse mock mode in a production / Railway runtime ─────────
 // Mock mode NEVER makes real scoring calls; if it ever activated in production it
 // would persist non-scores over real data. We refuse to start in that case.
@@ -1396,6 +1408,20 @@ export async function completeScoring(
       }
     } else {
       errors.push(`${providerName}: not available`);
+    }
+
+    // EXPERIMENT_NO_FALLBACK: for paired-comparison runs the arm must be graded
+    // ONLY by its designated primary provider. The primary has already exhausted
+    // its bounded retries above; rather than contaminating the arm by falling back
+    // to a different provider/model, abort this call with a typed error so the
+    // caller can exclude (abort) the company for this arm. Default off → the
+    // fallback chain below runs exactly as before in production / normal runs.
+    if (experimentNoFallbackEnabled()) {
+      throw new ProviderScoringError(
+        providerName,
+        lastFailureClass,
+        `[EXPERIMENT_NO_FALLBACK] primary ${providerName} exhausted after retries; fallback disabled: ${errors.join(' | ')}`,
+      );
     }
 
     // Configuration-driven fallback: use PROVIDER_FALLBACK_ORDER to determine
