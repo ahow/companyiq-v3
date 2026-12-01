@@ -32,7 +32,11 @@ import {
   requestAbortSignal,
 } from "./lifecycle-fence.js";
 import { isIsolatedChild, remoteAcquire, remoteRelease } from "./isolation-ipc.js";
-import { alertOnOpenRouterError } from "./openrouter-alert.js";
+import { alertOnOpenRouterError, alertOnProviderCreditAuthError } from "./openrouter-alert.js";
+
+/** Families whose DIRECT calls we alert on for 402/401/403 credit/auth failures.
+ *  openrouter has its own dedicated alert (alertOnOpenRouterError). */
+const DIRECT_CREDIT_AUTH_ALERT_FAMILIES = new Set(["deepseek", "zai"]);
 
 // ─── Key Collection Helper ───────────────────────────────────────────────────
 
@@ -1374,6 +1378,10 @@ export async function completeScoring(
             }
             scoringReqLog(ctx, "settle", { provider: primary.name, role: "primary", tryN: attempt + 1, callType, measureId, outcome: "error", ms: Date.now() - t0, reason: String(error?.message || error) });
             const failureClass = classifyProviderError(error);
+            // Fire-and-forget direct-provider credit/auth alert (402/401/403) for
+            // DeepSeek / GLM-z.ai primary calls. Auth failures are NOT caught by the
+            // credit breaker below, so without this they would surface no alert.
+            if (DIRECT_CREDIT_AUTH_ALERT_FAMILIES.has(primary.family)) void alertOnProviderCreditAuthError(error, primary.name);
             lastFailureClass = failureClass;
             if (failureClass === "rate_limited") noteRateLimited();
             const isCredit = failureClass === "quota_exhausted";
@@ -1479,6 +1487,7 @@ export async function completeScoring(
         // throws into the scoring path). No-op unless this is an openrouter
         // provider AND the error is a 402/credit or 401/403/auth failure.
         if (fallback.family === "openrouter") void alertOnOpenRouterError(error);
+        else if (DIRECT_CREDIT_AUTH_ALERT_FAMILIES.has(fallback.family)) void alertOnProviderCreditAuthError(error, fallback.name);
         if (fbClass === "rate_limited") noteRateLimited();
         errors.push(`${fallback.name}[${fbClass}]: ${error.message || 'unknown error'}`);
         lastFailureClass = fbClass;
@@ -1562,6 +1571,7 @@ async function completeWithFallbackInner(
     } catch (error: any) {
       if (signal && isScoringCancellation(error, signal)) throw isLifecycleCancelledError(error) ? error : cancellationFromSignal(signal, `fallback-inner:${fallback.name}`);
       if (fallback.family === "openrouter") void alertOnOpenRouterError(error);
+      else if (DIRECT_CREDIT_AUTH_ALERT_FAMILIES.has(fallback.family)) void alertOnProviderCreditAuthError(error, fallback.name);
       const msg = `${fallback.name}: ${error.message || error.response?.data?.error?.message || 'unknown error'}`;
       errors.push(msg);
       console.warn(`[AI] Fallback ${msg}`);

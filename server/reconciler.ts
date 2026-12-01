@@ -40,7 +40,7 @@ import { getQueue } from "./queue.js";
 import { isResurrectEligible, ORPHAN_REJECTION_REASON } from "./lib/reconcile-resurrect.js";
 import { routeFailedBatch } from "./lib/batch-completion-route.js";
 import { backfillNullDomainsViaFmp } from "./lib/domain-backfill.js";
-import { checkOpenRouterFallbackRate } from "./lib/openrouter-alert.js";
+import { checkOpenRouterFallbackRate, checkDeepSeekBalanceDaily } from "./lib/openrouter-alert.js";
 
 // ─── Tunables ────────────────────────────────────────────────────────────────
 const RECONCILE_INTERVAL_MS = parseInt(process.env.RECONCILE_INTERVAL_MS || "300000", 10); // 5 min
@@ -681,6 +681,17 @@ export function startReconciler(): void {
         }
       } catch (e: any) {
         console.error(`[Reconciler] openrouter fallback-rate check error (non-fatal): ${e?.message}`);
+      }
+      // Daily DeepSeek low-balance check (self-throttles to once/day internally).
+      // DeepSeek has no auto-recharge, so a draining balance must surface before it
+      // hits zero. Non-fatal: alerting must never break a reconcile pass.
+      try {
+        const b = await checkDeepSeekBalanceDaily();
+        if (b.fired) {
+          console.warn(`[Reconciler] DeepSeek low-balance alert raised (balance=${b.usdBalance ?? "unknown"} USD, available=${b.isAvailable})`);
+        }
+      } catch (e: any) {
+        console.error(`[Reconciler] deepseek balance check error (non-fatal): ${e?.message}`);
       }
     } catch (e: any) {
       console.error(`[Reconciler] pass error (non-fatal): ${e?.message}`);
