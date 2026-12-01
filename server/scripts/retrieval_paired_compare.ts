@@ -86,6 +86,7 @@
 
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
+import { pathToFileURL } from "url";
 
 // ─── config from env ────────────────────────────────────────────────────────────
 const FRAMEWORK_ID = parseInt(process.env.RPC_FRAMEWORK_ID || "26", 10);
@@ -169,7 +170,107 @@ type RecallLabel = { companyId: number; measureIds: string[]; docUrlSubstring?: 
 // fidelity section of the report). 'accepted_fallback' = DEGRADED (first-party only).
 type CorpusSource = "batch_corpus" | "corpusHash" | "sourceDocuments" | "accepted_fallback";
 
-type MeasureVerdict = { measureId: string; verdict: string; score: number };
+// Per-measure verdict for one arm. `provider` / `model` record the ACTUAL
+// post-fallback provider + model that graded this measure (comparison-integrity,
+// s9). Older checkpoints predate these fields; readers MUST treat missing as
+// "unknown" (never crash). See `normProvider` / `partitionArmMatchedPairs`.
+type MeasureVerdict = { measureId: string; verdict: string; score: number; provider?: string; model?: string };
+
+// ─── COMPARISON INTEGRITY (s9): arm-provider/model match ──────────────────────
+// Normalise a provider/model tag: blank/undefined → "unknown" (backward-compat
+// with old jsonl checkpoints that carry no provider/model).
+export function normProvider(v: string | undefined | null): string {
+  const s = (v ?? "").trim();
+  return s ? s : "unknown";
+}
+
+// ─── Fix #1 helper: per-arm cost-ledger run_tag ───────────────────────────────
+// Compose the per-arm run_tag emitted into paid_call_events.run_tag. Keeping arms
+// under DISTINCT tags ("<base>:armOff" / ":armOn" / ":armOffAgain") lets per-arm
+// spend and call counts be reconciled unambiguously. Pure + exported for testing.
+export function armRunTag(base: string, armLabel: string): string {
+  return `${base}:${armLabel}`;
+}
+
+// ─── Fix #2 guard: fail fast on a bad company id ──────────────────────────────
+// paid_call_events.company_id MUST be the real company for every experiment call.
+// The killed resume run emitted 4694 calls with company_id=NULL/0 because the
+// harness called the analyzer with no attribution context. We now wrap every
+// scoring pass in runWithLlmContext/runWithDiagContext, but a null/0/NaN company
+// id threaded in would silently re-introduce the defect — so assert it up front
+// (per company, before any paid call) and abort rather than emit unattributable
+// spend. Throws on null/undefined/0/negative/non-integer ids.
+export function assertValidCompanyId(id: number | null | undefined): number {
+  if (id === null || id === undefined || !Number.isFinite(id) || !Number.isInteger(id) || id <= 0) {
+    throw new Error(
+      `[paired-compare] refusing to score with invalid company_id=${id === null ? "null" : id === undefined ? "undefined" : id}; ` +
+      `paid_call_events.company_id would be NULL/0. Fix company selection before running.`,
+    );
+  }
+  return id;
+}
+
+export type MismatchedPair = {
+  companyId: number;
+  companyName?: string;
+  measureId: string;
+  offProvider: string;
+  offModel: string;
+  onProvider: string;
+  onModel: string;
+};
+
+export type ArmMatchPartition = {
+  // Arm-matched (company,measure) pairs — the ONLY pairs that feed the verdict-
+  // change tallies and headline effect numbers.
+  matchedPairs: Array<{ companyId: number; measureId: string; offVerdict: string; onVerdict: string; changed: boolean }>;
+  // Arm-MISMATCHED pairs (off vs on provider OR model differ) — excluded.
+  mismatchedPairs: MismatchedPair[];
+  matchedDenominator: number; // = matchedPairs.length (arm-matched (company,measure) cells)
+  droppedCount: number;       // = mismatchedPairs.length
+  changedCount: number;       // verdict changes over matched pairs only
+};
+
+// Pure, DB/provider-free partition used by both the harness aggregation and the
+// unit test. For each (company, measure) present in BOTH arms, compare the OFF-arm
+// provider+model against the ON-arm provider+model; if either differs the pair is
+// DROPPED (excluded from change tallies) and listed as mismatched. Measures that
+// appear in only one arm are not pairs and are ignored here.
+export function partitionArmMatchedPairs(
+  results: Array<{ companyId: number; companyName?: string; off: MeasureVerdict[]; on: MeasureVerdict[] }>,
+): ArmMatchPartition {
+  const matchedPairs: ArmMatchPartition["matchedPairs"] = [];
+  const mismatchedPairs: MismatchedPair[] = [];
+  for (const r of results) {
+    const onById = new Map(r.on.map((m) => [m.measureId, m]));
+    for (const o of r.off) {
+      const n = onById.get(o.measureId);
+      if (!n) continue; // not a pair — measure missing from the ON arm
+      const offProvider = normProvider(o.provider);
+      const offModel = normProvider(o.model);
+      const onProvider = normProvider(n.provider);
+      const onModel = normProvider(n.model);
+      if (offProvider !== onProvider || offModel !== onModel) {
+        mismatchedPairs.push({
+          companyId: r.companyId, companyName: r.companyName, measureId: o.measureId,
+          offProvider, offModel, onProvider, onModel,
+        });
+      } else {
+        matchedPairs.push({
+          companyId: r.companyId, measureId: o.measureId,
+          offVerdict: o.verdict, onVerdict: n.verdict, changed: o.verdict !== n.verdict,
+        });
+      }
+    }
+  }
+  return {
+    matchedPairs,
+    mismatchedPairs,
+    matchedDenominator: matchedPairs.length,
+    droppedCount: mismatchedPairs.length,
+    changedCount: matchedPairs.filter((p) => p.changed).length,
+  };
+}
 type CompanyResult = {
   companyId: number;
   companyName: string;
@@ -229,7 +330,17 @@ async function main() {
   // backstop that aborts the run if any verdict-cache WRITE is attempted anyway.)
   process.env.VERDICT_CACHE_ENABLED = "0";
   // Tag every cost-ledger row this harness causes as experiment spend.
+  // NOTE: this is the BASE tag; scorePass() overrides LLM_USAGE_TAG per arm
+  // (":armOff" / ":armOn" / ":armOffAgain") so each arm's spend/call-counts are
+  // reconcilable from paid_call_events without ambiguity (fix #1).
   process.env.LLM_USAGE_TAG = LLM_USAGE_TAG;
+  // EXPERIMENT FALLBACK OFF (fix #3): each arm must be graded ONLY by its
+  // designated provider/model so OFF and ON pairs stay comparable. completeScoring
+  // honours EXPERIMENT_NO_FALLBACK: it retries the primary a bounded number of
+  // times (SCORING_PROVIDER_RETRIES) then throws instead of switching provider.
+  // We abort the company for that arm on failure rather than contaminating it.
+  process.env.EXPERIMENT_NO_FALLBACK = "1";
+  if (!process.env.SCORING_PROVIDER_RETRIES) process.env.SCORING_PROVIDER_RETRIES = "3";
 
   const { db, pool } = await import("../db.js");
   const { sql } = await import("drizzle-orm");
@@ -241,8 +352,29 @@ async function main() {
   installWriteGuard(pool);
   log(`verdict cache DISABLED (VERDICT_CACHE_ENABLED=0); write-guard ARMED; ledger tag="${LLM_USAGE_TAG}"`);
   const { analyzeCompanyMeasures } = await import("../lib/analyzer.js");
+  // getProvider resolves a provider NAME → its registered model (the single source
+  // of truth completeScoring itself uses). The analyzer records the ACTUAL post-
+  // fallback provider on each measure as `_gradedBy`; we map that to its model here
+  // so every graded cell carries BOTH provider and model. A compound grader
+  // (e.g. "deepseek+glm-4.6" from self-consistency/cascade) is mapped segment-wise.
+  const { getProvider } = await import("../lib/ai-providers.js");
+  const resolveModelForProvider = (providerTag: string): string => {
+    const tag = normProvider(providerTag);
+    if (tag === "unknown") return "unknown";
+    // Strip any role annotation like "(3-way)" / "(arbiter→deepseek)" before "+".
+    const parts = tag.split("+").map((p) => p.replace(/\(.*?\)/g, "").trim()).filter(Boolean);
+    if (!parts.length) return "unknown";
+    const models = parts.map((name) => getProvider(name)?.model || "unknown");
+    return models.join("+");
+  };
   const storage = await import("../storage.js");
-  const { loadPriceTable, lookupPrice, normalizeModelName } = await import("../lib/llm-usage.js");
+  const { loadPriceTable, lookupPrice, normalizeModelName, runWithLlmContext } = await import("../lib/llm-usage.js");
+  // Context wrappers (fix #2): paid_call_events.company_id is read by
+  // buildPaidCallRow from the ambient llm/diag contexts. Production wraps each
+  // company's scoring in runWithLlmContext + runWithDiagContext; the harness must
+  // do the same or every emitted call gets company_id=NULL (as the killed resume
+  // run did). scorePass() wraps analyzeCompanyMeasures in both.
+  const { runWithDiagContext } = await import("../lib/diag-context.js");
 
   // Price the scoring model (reuse the project's own price table — ONE source of truth).
   const priceTable = loadPriceTable();
@@ -460,7 +592,12 @@ async function main() {
     const out: MeasureVerdict[] = [];
     for (const cat of res.categories || []) {
       for (const m of cat.measures || []) {
-        out.push({ measureId: m.measureId, verdict: String(m.verdict), score: Number(m.score) });
+        // `_gradedBy` is the ACTUAL post-fallback provider the analyzer recorded for
+        // this measure (set from completeScoring's returned provider). Map it to its
+        // model via the provider registry. Missing → "unknown" (never crash).
+        const provider = normProvider((m as any)._gradedBy);
+        const model = resolveModelForProvider(provider);
+        out.push({ measureId: m.measureId, verdict: String(m.verdict), score: Number(m.score), provider, model });
       }
     }
     return out;
@@ -478,23 +615,52 @@ async function main() {
 
   // One scoring pass for a profile state. Returns verdicts; retrieval labels on which
   // docs reached the pack are derived from quotes' sourceUrl.
-  async function scorePass(companyId: number, companyName: string, profileOn: boolean, docs: Awaited<ReturnType<typeof loadFrozenDocs>>) {
+  // armLabel identifies the arm for per-arm cost-ledger tagging (fix #1) and diag
+  // stage. Passes run sequentially (awaited), so mutating process.env per call and
+  // restoring it in finally cannot interleave across arms.
+  async function scorePass(
+    companyId: number,
+    companyName: string,
+    profileOn: boolean,
+    docs: Awaited<ReturnType<typeof loadFrozenDocs>>,
+    armLabel: string,
+    batchId: number,
+  ) {
+    // Fix #2: fail fast before emitting any paid call with a bad company id.
+    assertValidCompanyId(companyId);
     if (profileOn) process.env.RETRIEVAL_PRIMARY_DISCLOSURE = "1";
     else delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
-    const res = await analyzeCompanyMeasures({
-      workspaceId: WORKSPACE_ID,
-      companyName,
-      companyId,
-      documentTexts: docs.texts,
-      documentUrls: docs.urls,
-      documentTitles: docs.titles,
-      documentIds: docs.docIds,
-      framework: framework as any,
-      measures: measures as any,
-      freshScoring: true, // bypass verdict cache so OFF and ON are both recomputed
-      skipFetch: true, // frozen corpus — never re-retrieve
-    });
-    return res;
+    // Fix #1: distinct run_tag per arm so paid_call_events spend/call-counts are
+    // reconcilable per arm. Restored in finally so arms never cross-contaminate.
+    const prevTag = process.env.LLM_USAGE_TAG;
+    process.env.LLM_USAGE_TAG = armRunTag(LLM_USAGE_TAG, armLabel);
+    try {
+      // Fix #2: thread the real company id (+ workspace/framework/batch) through the
+      // ambient contexts buildPaidCallRow reads, exactly as a production run does, so
+      // every emitted paid_call_events row carries the real company_id.
+      return await runWithLlmContext(
+        { workspaceId: WORKSPACE_ID, companyId, frameworkId: FRAMEWORK_ID, batchId, callType: "scoring" },
+        () => runWithDiagContext(
+          { companyId, frameworkId: FRAMEWORK_ID, batchId, stage: `paired-compare:${armLabel}` },
+          () => analyzeCompanyMeasures({
+            workspaceId: WORKSPACE_ID,
+            companyName,
+            companyId,
+            documentTexts: docs.texts,
+            documentUrls: docs.urls,
+            documentTitles: docs.titles,
+            documentIds: docs.docIds,
+            framework: framework as any,
+            measures: measures as any,
+            freshScoring: true, // bypass verdict cache so OFF and ON are both recomputed
+            skipFetch: true, // frozen corpus — never re-retrieve
+          }),
+        ),
+      );
+    } finally {
+      if (prevTag === undefined) delete process.env.LLM_USAGE_TAG;
+      else process.env.LLM_USAGE_TAG = prevTag;
+    }
   }
 
   // ── PACK-ONLY DIAGNOSTIC (spends NO LLM budget; writes NO verdicts) ──────────
@@ -796,6 +962,10 @@ async function main() {
   let cumulativeCost = results.reduce((s, r) => s + r.projectedCostUsd, 0);
   let stoppedForBudget = false;
   let processed = 0;
+  // Fix #3: companies aborted for an arm because its designated provider failed
+  // (after bounded retries) and fallback is disabled. Recorded & excluded rather
+  // than graded by a different provider, which would break arm comparability.
+  const abortedArms: Array<{ companyId: number; companyName: string; arm: string; reason: string }> = [];
 
   for (const co of companyRows) {
     if (done.has(co.id)) continue;
@@ -813,10 +983,38 @@ async function main() {
         break;
       }
 
-      const offRes = await scorePass(co.id, co.name, false, docs);
-      const onRes = await scorePass(co.id, co.name, true, docs);
+      // Fix #3: each arm uses ONLY its designated provider (fallback disabled). If
+      // the provider fails after bounded retries, scorePass throws; we record the
+      // abort and skip the WHOLE company for the required (OFF/ON) arms, because a
+      // pair needs both arms graded by the same provider. The noise OFF-again arm is
+      // optional, so an abort there just omits the noise check for this company.
+      let offRes, onRes;
+      try {
+        offRes = await scorePass(co.id, co.name, false, docs, "armOff", co.batchId);
+      } catch (e) {
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+        abortedArms.push({ companyId: co.id, companyName: co.name, arm: "off", reason: (e as Error)?.message ?? String(e) });
+        log(`company ${co.id} ${co.name}: ABORTED arm=off (no fallback) — ${(e as Error)?.message ?? e} — excluding company`);
+        continue;
+      }
+      try {
+        onRes = await scorePass(co.id, co.name, true, docs, "armOn", co.batchId);
+      } catch (e) {
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+        abortedArms.push({ companyId: co.id, companyName: co.name, arm: "on", reason: (e as Error)?.message ?? String(e) });
+        log(`company ${co.id} ${co.name}: ABORTED arm=on (no fallback) — ${(e as Error)?.message ?? e} — excluding company`);
+        continue;
+      }
       // NOISE ARM: a SECOND independent OFF pass (profile identical to the first OFF).
-      const offAgainRes = inNoiseArm ? await scorePass(co.id, co.name, false, docs) : null;
+      let offAgainRes = null;
+      if (inNoiseArm) {
+        try {
+          offAgainRes = await scorePass(co.id, co.name, false, docs, "armOffAgain", co.batchId);
+        } catch (e) {
+          abortedArms.push({ companyId: co.id, companyName: co.name, arm: "offAgain", reason: (e as Error)?.message ?? String(e) });
+          log(`company ${co.id} ${co.name}: ABORTED arm=offAgain (no fallback) — ${(e as Error)?.message ?? e} — omitting noise check`);
+        }
+      }
       delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
 
       const off = flattenVerdicts(offRes);
@@ -882,9 +1080,20 @@ async function main() {
   }
 
   // ─── write reports ─────────────────────────────────────────────────────────
-  // Aggregate: verdicts changed by measure.
+  // COMPARISON INTEGRITY (s9): drop (company,measure) pairs whose OFF-arm and
+  // ON-arm provider/model differ. ALL verdict-change tallies and headline effect
+  // numbers below are computed ONLY over arm-matched pairs; mismatched pairs are
+  // excluded and listed separately (report section + paired_compare_mismatched_pairs.csv).
+  const integrity = partitionArmMatchedPairs(results);
+  const matchedChanged = integrity.matchedPairs.filter((p) => p.changed);
+  log(`comparison integrity: arm-matched pairs=${integrity.matchedDenominator}, dropped (arm-mismatched) pairs=${integrity.droppedCount}`);
+
+  // Aggregate: verdicts changed by measure — ARM-MATCHED PAIRS ONLY.
   const changedByMeasure = new Map<string, number>();
-  for (const r of results) for (const c of r.changed) changedByMeasure.set(c.measureId, (changedByMeasure.get(c.measureId) || 0) + 1);
+  for (const p of matchedChanged) changedByMeasure.set(p.measureId, (changedByMeasure.get(p.measureId) || 0) + 1);
+  // Arm-matched denominator per measure (pairs kept for that measure).
+  const matchedByMeasure = new Map<string, number>();
+  for (const p of integrity.matchedPairs) matchedByMeasure.set(p.measureId, (matchedByMeasure.get(p.measureId) || 0) + 1);
 
   // NOISE ARM aggregate: per-measure off-vs-off-again disagreement (scorer noise).
   const noiseResults = results.filter((r) => r.inNoiseArm && r.offAgain);
@@ -892,21 +1101,21 @@ async function main() {
   const noiseByMeasure = new Map<string, number>();
   for (const r of noiseResults) for (const c of r.noiseChanged || []) noiseByMeasure.set(c.measureId, (noiseByMeasure.get(c.measureId) || 0) + 1);
 
-  // Per-measure rates: raw ON-vs-OFF change rate, noise (off-vs-off-again) rate, and
-  // the NET (raw − noise) change rate. Rates are per-company fractions in [0,1].
-  const totalCompanies = results.length || 1;
+  // Per-measure rates: raw ON-vs-OFF change rate (over arm-matched pairs for that
+  // measure), noise (off-vs-off-again) rate, and the NET (raw − noise) change rate.
   const measureIds = measures.map((m: any) => m.measureId as string);
   const perMeasure = measureIds.map((mid) => {
     const rawCount = changedByMeasure.get(mid) || 0;
+    const matchedDen = matchedByMeasure.get(mid) || 0;
     const noiseCount = noiseByMeasure.get(mid) || 0;
-    const rawRate = rawCount / totalCompanies;
+    const rawRate = matchedDen ? rawCount / matchedDen : 0;
     const noiseRate = noiseCompanies ? noiseCount / noiseCompanies : 0;
-    return { measureId: mid, rawCount, rawRate, noiseCount, noiseRate, netRate: rawRate - noiseRate };
+    return { measureId: mid, rawCount, matchedDenominator: matchedDen, rawRate, noiseCount, noiseRate, netRate: rawRate - noiseRate };
   });
-  // Overall rates across all (company,measure) cells.
-  const rawTotalChanged = results.reduce((s, r) => s + r.changed.length, 0);
+  // Overall rates over ARM-MATCHED (company,measure) cells only.
+  const rawTotalChanged = integrity.changedCount;
   const noiseTotalChanged = noiseResults.reduce((s, r) => s + (r.noiseChanged?.length || 0), 0);
-  const rawOverallRate = rawTotalChanged / (totalCompanies * (measureIds.length || 1));
+  const rawOverallRate = integrity.matchedDenominator ? rawTotalChanged / integrity.matchedDenominator : 0;
   const noiseOverallRate = noiseCompanies ? noiseTotalChanged / (noiseCompanies * (measureIds.length || 1)) : 0;
   const netOverallRate = rawOverallRate - noiseOverallRate;
 
@@ -922,7 +1131,19 @@ async function main() {
     framework: FRAMEWORK_ID, companies: results.length, stoppedForBudget,
     cumulativeCostUsd: cumulativeCost, budgetUsd: BUDGET_USD, pricingModel: PRICING_MODEL,
     verdictCacheDisabled: true, ledgerTag: LLM_USAGE_TAG,
+    // Fix #3: companies excluded because a designated provider failed and fallback
+    // was disabled (EXPERIMENT_NO_FALLBACK=1). NOT graded by a substitute provider.
+    noFallback: true,
+    abortedArms,
+    abortedArmCount: abortedArms.length,
     changedByMeasure: Object.fromEntries(changedByMeasure),
+    // COMPARISON INTEGRITY (s9): headline numbers are over arm-matched pairs only.
+    integrity: {
+      armMatchedPairs: integrity.matchedDenominator,
+      droppedMismatchedPairs: integrity.droppedCount,
+      verdictsChangedMatched: integrity.changedCount,
+      mismatchedPairs: integrity.mismatchedPairs,
+    },
     noise: {
       noiseArmSize: NOISE_ARM_SIZE, noiseCompanies,
       noiseByMeasure: Object.fromEntries(noiseByMeasure),
@@ -933,32 +1154,67 @@ async function main() {
     results,
   }, null, 2));
 
-  // CSV
-  const csv = ["companyId,companyName,anchorBatchId,corpusSource,corpusDocCount,measureId,offVerdict,onVerdict,changed"];
+  // CSV — now carries each arm's provider+model and an armMatched flag. `changed`
+  // is only meaningful when armMatched=1 (mismatched pairs are excluded from tallies).
+  const csv = ["companyId,companyName,anchorBatchId,corpusSource,corpusDocCount,measureId,offVerdict,onVerdict,changed,offProvider,offModel,onProvider,onModel,armMatched"];
   for (const r of results) {
     const onById = new Map(r.on.map((m) => [m.measureId, m]));
     for (const o of r.off) {
       const n = onById.get(o.measureId);
-      const changed = n && n.verdict !== o.verdict ? "1" : "0";
-      csv.push(`${r.companyId},${JSON.stringify(r.companyName)},${r.anchorBatchId ?? ""},${r.corpusSource ?? ""},${r.corpusDocCount ?? ""},${o.measureId},${o.verdict},${n?.verdict ?? ""},${changed}`);
+      const offProvider = normProvider(o.provider), offModel = normProvider(o.model);
+      const onProvider = normProvider(n?.provider), onModel = normProvider(n?.model);
+      const armMatched = n && offProvider === onProvider && offModel === onModel ? "1" : "0";
+      const changed = n && armMatched === "1" && n.verdict !== o.verdict ? "1" : "0";
+      csv.push(`${r.companyId},${JSON.stringify(r.companyName)},${r.anchorBatchId ?? ""},${r.corpusSource ?? ""},${r.corpusDocCount ?? ""},${o.measureId},${o.verdict},${n?.verdict ?? ""},${changed},${offProvider},${offModel},${onProvider},${onModel},${armMatched}`);
     }
   }
   writeFileSync(join(OUT_DIR, "paired_compare.csv"), csv.join("\n"));
 
-  // Markdown report.
-  const allChanged = results.flatMap((r) => r.changed.map((c) => ({ ...c, companyId: r.companyId, companyName: r.companyName })));
+  // Machine-readable list of DROPPED (arm-mismatched) pairs (s9 comparison integrity).
+  const mmCsv = ["companyId,companyName,measureId,offProvider,offModel,onProvider,onModel"];
+  for (const p of integrity.mismatchedPairs) {
+    mmCsv.push(`${p.companyId},${JSON.stringify(p.companyName ?? "")},${p.measureId},${p.offProvider},${p.offModel},${p.onProvider},${p.onModel}`);
+  }
+  writeFileSync(join(OUT_DIR, "paired_compare_mismatched_pairs.csv"), mmCsv.join("\n"));
+  log(`WROTE paired_compare_mismatched_pairs.csv (${integrity.mismatchedPairs.length} dropped pairs)`);
+
+  // Markdown report. The changed-verdicts SAMPLE and tallies use ARM-MATCHED pairs
+  // only; mismatched pairs are listed in their own section (i-b).
+  const mismatchedKeys = new Set(integrity.mismatchedPairs.map((p) => `${p.companyId}|${p.measureId}`));
+  const allChanged = results.flatMap((r) =>
+    r.changed
+      .filter((c) => !mismatchedKeys.has(`${r.companyId}|${c.measureId}`))
+      .map((c) => ({ ...c, companyId: r.companyId, companyName: r.companyName })),
+  );
   const md: string[] = [];
   md.push(`# RETRIEVAL_PRIMARY_DISCLOSURE paired comparison — framework ${FRAMEWORK_ID}`);
   md.push("");
   md.push(`- companies scored: **${results.length}**${stoppedForBudget ? " (stopped early for budget)" : ""}`);
   md.push(`- projected cost: **$${cumulativeCost.toFixed(2)}** of $${BUDGET_USD} cap (model ${PRICING_MODEL}, providers ${SCORING_PROVIDERS.join("/")})`);
-  md.push(`- total verdicts changed: **${allChanged.length}**`);
+  md.push(`- **arm-matched (company,measure) pairs (denominator): ${integrity.matchedDenominator}**`);
+  md.push(`- **dropped arm-mismatched pairs: ${integrity.droppedCount}**`);
+  md.push(`- total verdicts changed (arm-matched only): **${integrity.changedCount}**`);
   md.push("");
-  md.push("## (i) Verdicts changed by measure (off → on)");
+  md.push("## (i) Verdicts changed by measure (off → on) — arm-matched pairs only");
   md.push("");
-  md.push("| measureId | companies changed |");
-  md.push("|---|---|");
-  for (const [m, n] of [...changedByMeasure.entries()].sort((a, b) => b[1] - a[1])) md.push(`| ${m} | ${n} |`);
+  md.push("| measureId | companies changed | arm-matched denominator |");
+  md.push("|---|---|---|");
+  for (const [m, n] of [...changedByMeasure.entries()].sort((a, b) => b[1] - a[1])) md.push(`| ${m} | ${n} | ${matchedByMeasure.get(m) || 0} |`);
+  md.push("");
+  md.push("## (i-b) Dropped pairs — OFF/ON arms used a different provider or model");
+  md.push("");
+  md.push(`Comparison integrity: a (company,measure) pair is EXCLUDED from every tally above when its OFF-arm provider+model differs from its ON-arm provider+model (e.g. a mid-run fallback graded one arm on a different provider). **${integrity.droppedCount}** pair(s) dropped; full machine-readable list in \`paired_compare_mismatched_pairs.csv\`.`);
+  md.push("");
+  if (integrity.mismatchedPairs.length) {
+    md.push("| companyId | company | measureId | offProvider | offModel | onProvider | onModel |");
+    md.push("|---|---|---|---|---|---|---|");
+    for (const p of integrity.mismatchedPairs.slice(0, 200)) {
+      md.push(`| ${p.companyId} | ${p.companyName ?? ""} | ${p.measureId} | ${p.offProvider} | ${p.offModel} | ${p.onProvider} | ${p.onModel} |`);
+    }
+    if (integrity.mismatchedPairs.length > 200) md.push(`| … | _${integrity.mismatchedPairs.length - 200} more in CSV_ | | | | | |`);
+  } else {
+    md.push("_No arm-mismatched pairs — every graded (company,measure) used the same provider+model in both arms._");
+  }
   md.push("");
   md.push("## (ii) C1 recall on the label set");
   md.push("");
@@ -998,7 +1254,8 @@ async function main() {
   md.push("");
   md.push("## (v) Noise arm & net-of-noise change rate");
   md.push("");
-  md.push(`- verdict cache: **DISABLED** in every arm (VERDICT_CACHE_ENABLED=0); cost-ledger tag: \`${LLM_USAGE_TAG}\``);
+  md.push(`- verdict cache: **DISABLED** in every arm (VERDICT_CACHE_ENABLED=0); cost-ledger base tag: \`${LLM_USAGE_TAG}\` (per-arm tags: \`${LLM_USAGE_TAG}:armOff\` / \`:armOn\` / \`:armOffAgain\`)`);
+  md.push(`- provider fallback: **DISABLED** (EXPERIMENT_NO_FALLBACK=1); each arm graded only by its designated provider. Companies aborted on provider failure (excluded, not graded by a substitute): **${abortedArms.length}**${abortedArms.length ? ` — ${abortedArms.map((a) => `${a.companyId}/${a.arm}`).join(", ")}` : ""}`);
   md.push(`- noise arm: profile OFF run a SECOND time on **${noiseCompanies}** companies (first ${NOISE_ARM_SIZE} by id) to measure scorer nondeterminism.`);
   md.push("");
   md.push(`- **raw** ON-vs-OFF change rate (per cell): **${(rawOverallRate * 100).toFixed(2)}%**`);
@@ -1017,7 +1274,16 @@ async function main() {
   delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
 }
 
-main().then(
-  () => { setTimeout(() => process.exit(0), 50).unref(); },
-  (e) => { console.error("FATAL", e); process.exit(1); },
-);
+// Only run the harness when invoked directly (not when imported by a unit test,
+// which imports the pure helpers e.g. partitionArmMatchedPairs). Standard ESM
+// main-detection: compare this module's URL to the entrypoint.
+const isDirectRun = (() => {
+  try { return import.meta.url === pathToFileURL(process.argv[1] || "").href; }
+  catch { return false; }
+})();
+if (isDirectRun) {
+  main().then(
+    () => { setTimeout(() => process.exit(0), 50).unref(); },
+    (e) => { console.error("FATAL", e); process.exit(1); },
+  );
+}
