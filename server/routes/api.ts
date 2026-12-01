@@ -2279,7 +2279,10 @@ apiRouter.get("/results", async (req: Request, res: Response) => {
     const { workspaceId } = getSessionContext(req);
     // Metadata only — excludes the large results_data blob so the list always
     // loads quickly regardless of snapshot size. Full data via GET /results/:id.
-    const results = await storage.getAnalysisResultsMeta(workspaceId);
+    // visibleOnly: exclude rejected rows and rows from non-completed (e.g.
+    // cancelled) batches from the displayed/exported list, so the "latest" result
+    // per framework is never taken from a batch that did not legitimately complete.
+    const results = await storage.getAnalysisResultsMeta(workspaceId, { visibleOnly: true });
     res.json(results);
   } catch (error: any) {
     res.status(500).json({ error: error.message });

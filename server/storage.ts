@@ -1,5 +1,5 @@
 import { db } from "./db.js";
-import { eq, and, sql, desc, asc, inArray, isNull } from "drizzle-orm";
+import { eq, ne, and, sql, desc, asc, inArray, isNull } from "drizzle-orm";
 import * as schema from "../shared/schema.js";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
@@ -3821,14 +3821,45 @@ export async function saveAnalysisResults(data: {
   }
 }
 
-export async function getAnalysisResults(workspaceId: number) {
-  return db.select().from(schema.analysisResults).where(eq(schema.analysisResults.workspaceId, workspaceId)).orderBy(desc(schema.analysisResults.createdAt));
+// Display/export visibility predicate for Results snapshots.
+//
+// When `visibleOnly` is requested, a snapshot is eligible to be shown (and so to
+// be picked as the "latest" for its framework by the Results page / exports) only
+// when BOTH hold:
+//   (a) its own acceptance_state is NOT 'rejected', AND
+//   (b) it belongs to a batch_runs row whose status = 'completed'.
+// This excludes snapshots written for a batch that never legitimately completed —
+// e.g. a CANCELLED batch whose snapshot was later rebuilt via the admin
+// recover-results path (the INSERT path does not check batch_runs.status, so such
+// rows do land in analysis_results; see batch 2270 → results 864/869).
+//
+// The filter is OPT-IN (default off) so it changes ONLY the display/export
+// selection. Internal callers (worker.ts saveBatchSnapshot idempotency check,
+// index.ts snapshot self-heal) must still see ALL rows — including cancelled-batch
+// rows — or their "does a snapshot already exist for this batch?" guard would
+// mis-fire and re-insert duplicates. Backward-compatible: with visibleOnly=false
+// the WHERE is exactly the original workspace filter.
+function visibleAnalysisResultsWhere(workspaceId: number, visibleOnly: boolean) {
+  const base = eq(schema.analysisResults.workspaceId, workspaceId);
+  if (!visibleOnly) return base;
+  return and(
+    base,
+    ne(schema.analysisResults.acceptanceState, "rejected"),
+    inArray(
+      schema.analysisResults.batchId,
+      db.select({ id: schema.batchRuns.id }).from(schema.batchRuns).where(eq(schema.batchRuns.status, "completed")),
+    ),
+  );
+}
+
+export async function getAnalysisResults(workspaceId: number, opts: { visibleOnly?: boolean } = {}) {
+  return db.select().from(schema.analysisResults).where(visibleAnalysisResultsWhere(workspaceId, opts.visibleOnly ?? false)).orderBy(desc(schema.analysisResults.createdAt));
 }
 
 // Metadata-only list (excludes the potentially huge results_data JSONB) so the
 // Results page loads fast and reliably regardless of how large any single saved
 // snapshot is. The full results_data is fetched on demand via getAnalysisResultById.
-export async function getAnalysisResultsMeta(workspaceId: number) {
+export async function getAnalysisResultsMeta(workspaceId: number, opts: { visibleOnly?: boolean } = {}) {
   return db
     .select({
       id: schema.analysisResults.id,
@@ -3843,7 +3874,7 @@ export async function getAnalysisResultsMeta(workspaceId: number) {
       createdAt: schema.analysisResults.createdAt,
     })
     .from(schema.analysisResults)
-    .where(eq(schema.analysisResults.workspaceId, workspaceId))
+    .where(visibleAnalysisResultsWhere(workspaceId, opts.visibleOnly ?? false))
     .orderBy(desc(schema.analysisResults.createdAt));
 }
 
