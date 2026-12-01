@@ -36,9 +36,12 @@ export default function CompanyDetailPage({ companyId, onBack }: CompanyDetailPa
   // surfaces agree. Display-only; never affects any score/verdict. Only a flag that
   // actually fired is shown (and only when the server could compute it).
   const confidence = (retrievalConfidence as any) || null;
-  const showNoOwnDocument = !!confidence?.computable && !!confidence?.noOwnDocumentFound;
+  const showEmptyCorpus = !!confidence?.computable && !!confidence?.emptyCorpusNoDocuments;
+  // Precedence: an empty corpus is the primary/explanatory signal and already implies
+  // "no own document found", so suppress the (redundant) own-document chip when it fires.
+  const showNoOwnDocument = !!confidence?.computable && !!confidence?.noOwnDocumentFound && !showEmptyCorpus;
   const showLargestOwnDocUnused = !!confidence?.computable && !!confidence?.largestOwnDocumentNotUsed;
-  const showConfidenceFlags = showNoOwnDocument || showLargestOwnDocUnused;
+  const showConfidenceFlags = showEmptyCorpus || showNoOwnDocument || showLargestOwnDocUnused;
 
   // Evidence funnel (§3, display-only): per-stage counts + provenance-health
   // signal from the API. Flags issuer-domain docs sitting in the third-party
@@ -207,6 +210,14 @@ export default function CompanyDetailPage({ companyId, onBack }: CompanyDetailPa
         <div className="rounded-lg border border-amber-200 bg-amber-50 p-4">
           <div className="text-sm font-semibold uppercase text-amber-600">Retrieval confidence</div>
           <div className="mt-2 flex flex-wrap gap-2">
+            {showEmptyCorpus && (
+              <span
+                className="inline-flex items-center rounded-full border border-amber-400 bg-amber-200 px-3 py-1 text-xs font-semibold text-amber-900"
+                title="The retrieved corpus is empty — zero documents reached the scorer. This is the primary signal; it implies no own document was found."
+              >
+                {RETRIEVAL_CONFIDENCE_LABELS.emptyCorpusNoDocuments}
+              </span>
+            )}
             {showNoOwnDocument && (
               <span
                 className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-3 py-1 text-xs font-medium text-amber-800"
