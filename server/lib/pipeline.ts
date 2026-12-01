@@ -34,6 +34,7 @@ import { faultTimeoutMs, maybeFireCancel } from "./fault-inject.js";
 import { resolveDeadlines } from "./deadlines.js";
 import { LifecycleCancelledError, isLifecycleCancelledError, requireOwnershipForBatchWrite, revokeAttempt, createOperationScope, OperationAbortedError, isOperationAbortedError, type OperationScope } from "./lifecycle-fence.js";
 import { searchCompanyDocuments, runTargetedDisclosureQuery, resolveCikForCompany, type DiscoveryResult } from "./discovery.js";
+import { persistDiscoveryDiagnostics, persistDiscoveryDiagnosticsEnabled } from "./discovery-diagnostics.js";
 import {
   getRequirementsForJurisdiction,
   verifyLatestPrimaryDisclosure,
@@ -2888,6 +2889,40 @@ async function runFetchPhase(opts: {
 
   // Update status to fetched
   await storage.updateCompany(companyId, workspaceId, { analysisStatus: "fetched" });
+
+  // Discovery diagnostics (default-on; PERSIST_DISCOVERY_DIAGNOSTICS !== "false").
+  // Persist, per run and per company, which candidate URLs were discovered and
+  // the outcome of each fetch, so a collapsed fetch stage leaves a visible row
+  // (many discovered, few fetched_ok, many failed) instead of a silent empty
+  // corpus. Strictly best-effort: it must never break or slow the analysis, so
+  // the whole block is wrapped and errors are swallowed inside the helper.
+  if (persistDiscoveryDiagnosticsEnabled()) {
+    try {
+      const { db: diagDbRead } = await import("../db.js");
+      const { sql: diagSql } = await import("drizzle-orm");
+      const diagRows: any = await diagDbRead.execute(diagSql`
+        SELECT url, title, type, gate_verdict, fetch_status, failure_reason
+        FROM documents
+        WHERE company_id = ${companyId}
+      `);
+      const candidates = (diagRows?.rows ?? []).map((r: any) => ({
+        url: r.url,
+        title: r.title ?? null,
+        type: r.type ?? null,
+        gateVerdict: r.gate_verdict ?? null,
+        fetchStatus: r.fetch_status ?? null,
+        failureReason: r.failure_reason ?? null,
+      }));
+      await persistDiscoveryDiagnostics({
+        companyId,
+        batchId: batchId ?? null,
+        frameworkId: (framework as any)?.id ?? null,
+        candidates,
+      });
+    } catch (diagErr: any) {
+      console.warn(`[${companyName}] discovery-diagnostics: skipped (non-fatal): ${diagErr?.message || diagErr}`);
+    }
+  }
 
   // PR 1 · Change 1c: return the resolved issuerProfile so runAnalysisPipeline
   // can thread it into the analyze phase for the pre-BM25 sanity gate. Optional
