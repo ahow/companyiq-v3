@@ -321,6 +321,11 @@ apiRouter.get("/companies/:id", async (req: Request, res: Response) => {
         companyDomain: (company as any).domain ?? null,
         documents: corpusDocs,
         measureScores: scores,
+        // Manifest fallback so OLDER results that predate the diag sidecar — e.g. the
+        // 565 batch-2270 empty-corpus companies — are still flagged. The derived
+        // researchStatus carries coverage.retrieved (0 for an empty corpus), and the
+        // measureScores carry the backfilled/not_assessed empty-corpus signature.
+        researchStatus: (researchStatus as any) ?? null,
       });
     } catch {
       /* additive/best-effort; never block the company read */
@@ -2518,7 +2523,11 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
       : [];
     // F4b per-company confidence columns appended at the very end of each row.
     const confidenceHeaders = confidenceOn
-      ? [RETRIEVAL_CONFIDENCE_CSV_HEADERS.noOwnDocumentFound, RETRIEVAL_CONFIDENCE_CSV_HEADERS.largestOwnDocumentNotUsed]
+      ? [
+          RETRIEVAL_CONFIDENCE_CSV_HEADERS.noOwnDocumentFound,
+          RETRIEVAL_CONFIDENCE_CSV_HEADERS.largestOwnDocumentNotUsed,
+          RETRIEVAL_CONFIDENCE_CSV_HEADERS.emptyCorpusNoDocuments,
+        ]
       : [];
     const headers = [...baseHeaders, ...measureHeaders, "Source Documents", ...researchHeaders, ...corpusHeaders, ...confidenceHeaders];
 
@@ -2795,10 +2804,17 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
           companyDomain: companyDomainById.get(cid) ?? null,
           documents: corpusDocsByCompany.get(cid) ?? [],
           measureScores: r.measureScores || [],
+          // Manifest fallback (detail_gz fields already on the snapshot row) so OLDER
+          // results that predate the diag sidecar — e.g. the 565 batch-2270
+          // empty-corpus companies — still get flagged in the CSV.
+          sourceDocuments: r.sourceDocuments || [],
+          publicationRecords: r.publicationRecords || [],
+          researchStatus: r.researchStatus || null,
         });
         confidenceValues = [
           flags.noOwnDocumentFound ? "YES" : "",
           flags.largestOwnDocumentNotUsed ? "YES" : "",
+          flags.emptyCorpusNoDocuments ? "YES" : "",
         ];
       }
 
