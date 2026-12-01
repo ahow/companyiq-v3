@@ -296,20 +296,32 @@ async function flushPaidCalls(): Promise<void> {
   flushing = true;
   const batch = buffer.splice(0, FLUSH_MAX_ROWS);
   try {
+    // Optional experiment tag (byte-stable when unset): see llm-usage flushUsage.
+    const runTag = (process.env.LLM_USAGE_TAG || "").trim() || null;
+    const cols = PAID_CALL_COLS + (runTag ? 1 : 0);
     const values: any[] = [];
     const tuples: string[] = [];
     batch.forEach((r, i) => {
-      const base = i * PAID_CALL_COLS;
-      tuples.push(`(${Array.from({ length: PAID_CALL_COLS }, (_, k) => `$${base + k + 1}`).join(",")})`);
+      const base = i * cols;
+      const ph = Array.from({ length: PAID_CALL_COLS }, (_, k) => `$${base + k + 1}`);
+      if (runTag) ph.push(`$${base + PAID_CALL_COLS + 1}`);
+      tuples.push(`(${ph.join(",")})`);
       values.push(...r);
+      if (runTag) values.push(runTag);
     });
     const p = await getPool();
-    await p.query(
-      `INSERT INTO paid_call_events
-         (request_id, call_kind, workspace_id, batch_id, job_id, company_id, framework_id,
+    const colList = runTag
+      ? `(request_id, call_kind, workspace_id, batch_id, job_id, company_id, framework_id,
           measure_id, role, stage, provider, model, endpoint,
           input_tokens, output_tokens, total_tokens, retry_count,
-          input_cost_usd, output_cost_usd, total_cost_usd, emit_ts)
+          input_cost_usd, output_cost_usd, total_cost_usd, emit_ts, run_tag)`
+      : `(request_id, call_kind, workspace_id, batch_id, job_id, company_id, framework_id,
+          measure_id, role, stage, provider, model, endpoint,
+          input_tokens, output_tokens, total_tokens, retry_count,
+          input_cost_usd, output_cost_usd, total_cost_usd, emit_ts)`;
+    await p.query(
+      `INSERT INTO paid_call_events
+         ${colList}
        VALUES ${tuples.join(",")}`,
       values
     );

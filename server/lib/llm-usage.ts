@@ -421,22 +421,36 @@ async function flushUsage(): Promise<void> {
   flushing = true;
   const batch = usageBuffer.splice(0, FLUSH_MAX_ROWS); // bound one INSERT's size
   try {
+    // Optional experiment tag (byte-stable when unset): when LLM_USAGE_TAG is set,
+    // every row this process writes carries it in run_tag so experiment spend is
+    // distinguishable from production. Unset → the INSERT is byte-identical to
+    // before (no run_tag column, same placeholder stride).
+    const runTag = (process.env.LLM_USAGE_TAG || "").trim() || null;
+    const cols = USAGE_COLS + (runTag ? 1 : 0);
     const values: any[] = [];
     const tuples: string[] = [];
     batch.forEach((r, i) => {
-      const base = i * USAGE_COLS;
-      tuples.push(`(${Array.from({ length: USAGE_COLS }, (_, k) => `$${base + k + 1}`).join(",")})`);
+      const base = i * cols;
+      const ph = Array.from({ length: USAGE_COLS }, (_, k) => `$${base + k + 1}`);
+      if (runTag) ph.push(`$${base + USAGE_COLS + 1}`);
+      tuples.push(`(${ph.join(",")})`);
       values.push(...r);
+      if (runTag) values.push(runTag);
     });
     const p = await getUsagePool();
     const diag = await import("./pg-diag.js");
     const runQuery = (...args: any[]): Promise<any> =>
       diag.isPoolInstrumented("usage") ? diag.instrumentedQuery("usage", args) : (p.query as any)(...args);
+    const colList = runTag
+      ? `(workspace_id, batch_id, company_id, framework_id, model, provider, call_type,
+          prompt_tokens, completion_tokens, total_tokens,
+          input_cost_usd, output_cost_usd, total_cost_usd, run_tag)`
+      : `(workspace_id, batch_id, company_id, framework_id, model, provider, call_type,
+          prompt_tokens, completion_tokens, total_tokens,
+          input_cost_usd, output_cost_usd, total_cost_usd)`;
     await runQuery(
       `INSERT INTO llm_usage_events
-         (workspace_id, batch_id, company_id, framework_id, model, provider, call_type,
-          prompt_tokens, completion_tokens, total_tokens,
-          input_cost_usd, output_cost_usd, total_cost_usd)
+         ${colList}
        VALUES ${tuples.join(",")}`,
       values
     );

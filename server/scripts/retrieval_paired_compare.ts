@@ -23,9 +23,32 @@
  *     checkpoint; a re-run skips companies already present. Delete the checkpoint
  *     to start over.
  *
+ * ── THREE ARMS + SAFETY HARDENING (owner-requested, pre-paid-run) ─────────────
+ *   1. NOISE ARM. Besides OFF and ON on all fw26 companies, the profile is run OFF
+ *      a SECOND time on the first RPC_NOISE_ARM_SIZE companies by id (default 10).
+ *      This measures scorer nondeterminism (off-vs-off-again disagreement), so the
+ *      ON-vs-OFF change rate is reported BOTH raw and NET of the noise floor.
+ *   2. VERDICT CACHE DISABLED in every arm. The analyzer honours
+ *      VERDICT_CACHE_ENABLED (env, default "1"); the harness forces it to "0" at
+ *      startup so no arm READS a cached verdict or WRITES one. Each pass also uses
+ *      freshScoring:true. (workspace_settings.verdict_cache_enabled can still
+ *      override per-workspace; the write-guard in #4 is the hard backstop.)
+ *   3. COST-LEDGER EXPERIMENT TAG. LLM_USAGE_TAG is set to
+ *      "experiment:retrieval_paired_compare" so every cost-ledger row this run
+ *      causes (llm_usage_events / paid_call_events) is tagged experiment, NOT
+ *      production scoring. The ledger writers are byte-stable no-ops when the env
+ *      is unset. Ledger writes are the ONE allowed write category (accounting).
+ *   4. WRITE-GUARD (hard fail). installWriteGuard(pool) wraps the main pool and
+ *      THROWS — aborting the run with a non-zero exit, naming the table+statement —
+ *      if any INSERT/UPDATE/DELETE/UPSERT targets measure_scores, verdict_cache,
+ *      analysis_results, analysis_result_companies, or batch_runs. SELECTs on those
+ *      tables are fine; the two ledgers use separate pools and are unaffected.
+ *   5. C1 RECALL SEED. RPC_RECALL_LABELS_JSON points at recall_labels.json, the
+ *      MICHELIN URD seed labels for the fw26 Governance/Asset/continuity measures.
+ *
  * ── WHAT IT EMITS (under OUT_DIR) ─────────────────────────────────────────────
  *   paired_compare.jsonl    per-company checkpoint (resume state)
- *   paired_compare.json     machine-readable full result + aggregates
+ *   paired_compare.json     machine-readable full result + aggregates (incl. noise)
  *   paired_compare.csv      per-(company,measure) off/on verdict + changed flag
  *   paired_compare.md       human report:
  *       (i)   verdicts changed by measure (off vs on)
@@ -33,23 +56,28 @@
  *             overall recall on the label set (RECALL_LABELS_JSON)
  *       (iii) cost per company (projected, with the model/prices used)
  *       (iv)  a sample of 20 changed verdicts WITH the passages that drove them
+ *       (v)   noise arm & net-of-noise change rate (raw / noise / net, per measure)
  *
- * ── EXACT INVOCATION (run in a scoring runtime with DB + LLM creds) ───────────
+ * ── EXACT INVOCATION — $48 CAP, VERDICT CACHE OFF (scoring runtime, DB+LLM creds) ─
  *   DATABASE_URL=postgres://…               # the scoring DB (frozen corpus lives here)
  *   AI_PROVIDER_MODE=live                    # real scoring; omit/mock → no paid calls
  *   RPC_FRAMEWORK_ID=26                       # framework to compare (default 26)
- *   RPC_WORKSPACE_ID=<wsId>                   # workspace that owns the fw26 batch
- *   RPC_BATCH_ID=<batchId>                    # OPTIONAL — restrict to one batch's companies
- *   RPC_BUDGET_USD=25                         # hard cap (default 25)
- *   RPC_SCORING_PROVIDERS=deepseek,glm-4.6,mistral   # providers to score with
+ *   RPC_WORKSPACE_ID=3                        # workspace that owns the fw26 batch
+ *   RPC_BUDGET_USD=48                         # hard cap for THIS run ($48)
+ *   RPC_NOISE_ARM_SIZE=10                     # OFF-again on first 10 companies by id
+ *   RPC_SCORING_PROVIDERS=deepseek,glm-4.6,mistral   # deepseek primary + cascade (prod-faithful)
  *   RPC_PRICING_MODEL=deepseek-chat           # model name used for cost pricing
  *   RPC_OUT_DIR=/home/ubuntu/ciq_rerun        # shadow output dir (default)
  *   RPC_RECALL_LABELS_JSON=/home/ubuntu/ciq_rerun/recall_labels.json  # C1 labels
  *     npx tsx server/scripts/retrieval_paired_compare.ts
+ *   (VERDICT_CACHE_ENABLED=0 and LLM_USAGE_TAG=experiment:retrieval_paired_compare
+ *    are set INTERNALLY by the harness at startup — no need to pass them.)
  *
- *   recall_labels.json shape (the MICHELIN URD seed labels drive C1 recall):
- *     [{ "companyId": 2783, "measureIds": ["fw26-G1","fw26-A5","fw26-L3"],
- *        "docUrlSubstring": "urd" }]
+ *   recall_labels.json shape — REAL confirmed fw26 values (drive C1 recall).
+ *   MICHELIN = company id 145 (workspace 3); fw26 measure ids are BARE (G1/A5/L3,
+ *   not "fw26-G1"); the labelled URD (doc 3581746) url contains "michelin-deu-2019-en":
+ *     [{ "companyId": 145, "measureIds": ["G1","A5","L3"],
+ *        "docUrlSubstring": "michelin-deu-2019-en" }]
  *
  * NOTE: this script is intentionally NOT run in the PR environment (no Postgres /
  * no LLM there). It is the ready-to-run harness the team executes post-merge in a
@@ -63,7 +91,7 @@ import { join } from "path";
 const FRAMEWORK_ID = parseInt(process.env.RPC_FRAMEWORK_ID || "26", 10);
 const WORKSPACE_ID = parseInt(process.env.RPC_WORKSPACE_ID || "0", 10);
 const BATCH_ID = process.env.RPC_BATCH_ID ? parseInt(process.env.RPC_BATCH_ID, 10) : null;
-const BUDGET_USD = parseFloat(process.env.RPC_BUDGET_USD || "25");
+const BUDGET_USD = parseFloat(process.env.RPC_BUDGET_USD || "48");
 const SCORING_PROVIDERS = (process.env.RPC_SCORING_PROVIDERS || "deepseek,glm-4.6,mistral")
   .split(",").map((s) => s.trim()).filter(Boolean);
 const PRICING_MODEL = process.env.RPC_PRICING_MODEL || "deepseek-chat";
@@ -73,6 +101,13 @@ const DOC_CAP_CHARS = parseInt(process.env.RPC_DOC_CAP_CHARS || "500000", 10);
 // Output token budget per scoring call (upper bound; matches the scoring max-tokens
 // default used in production). Used only for the CONSERVATIVE cost projection.
 const OUTPUT_TOKENS_PER_CALL = parseInt(process.env.RPC_OUTPUT_TOKENS_PER_CALL || "1200", 10);
+// NOISE ARM: re-run the profile OFF a SECOND time on the first N companies (by id)
+// to measure scorer nondeterminism, so the ON-vs-OFF change rate can be reported
+// NET of the off-vs-off-again noise floor. Default 10; set 0 to disable.
+const NOISE_ARM_SIZE = Math.max(0, parseInt(process.env.RPC_NOISE_ARM_SIZE || "10", 10));
+// Experiment tag applied to every cost-ledger row this harness causes (byte-stable
+// no-op in the ledger writers when empty). Honours a pre-set LLM_USAGE_TAG.
+const LLM_USAGE_TAG = process.env.LLM_USAGE_TAG || "experiment:retrieval_paired_compare";
 
 type RecallLabel = { companyId: number; measureIds: string[]; docUrlSubstring?: string };
 
@@ -85,6 +120,11 @@ type CompanyResult = {
   changed: Array<{ measureId: string; offVerdict: string; onVerdict: string; onPassage?: string }>;
   recall?: { labelled: string[]; retrievedOff: string[]; retrievedOn: string[] };
   projectedCostUsd: number;
+  // NOISE ARM (only populated for the first NOISE_ARM_SIZE companies): a SECOND
+  // OFF pass, and the off-vs-off-again disagreements that quantify scorer noise.
+  inNoiseArm?: boolean;
+  offAgain?: MeasureVerdict[];
+  noiseChanged?: Array<{ measureId: string; offVerdict: string; offAgainVerdict: string }>;
 };
 
 function log(...a: unknown[]) { console.log("[paired-compare]", ...a); }
@@ -96,8 +136,25 @@ async function main() {
   if (!WORKSPACE_ID) { console.error("RPC_WORKSPACE_ID required"); process.exit(1); }
   if (!existsSync(OUT_DIR)) mkdirSync(OUT_DIR, { recursive: true });
 
-  const { db } = await import("../db.js");
+  // ── SAFETY: disable the verdict cache for EVERY arm (reads AND writes) ───────
+  // The analyzer honours VERDICT_CACHE_ENABLED (env, default "1"); forcing it off
+  // here means no arm reads a cached verdict or writes one, so OFF / ON / OFF-again
+  // are each recomputed from scratch. (workspace_settings.verdict_cache_enabled can
+  // still override this at the workspace level; the write-guard below is the hard
+  // backstop that aborts the run if any verdict-cache WRITE is attempted anyway.)
+  process.env.VERDICT_CACHE_ENABLED = "0";
+  // Tag every cost-ledger row this harness causes as experiment spend.
+  process.env.LLM_USAGE_TAG = LLM_USAGE_TAG;
+
+  const { db, pool } = await import("../db.js");
   const { sql } = await import("drizzle-orm");
+
+  // ── HARD WRITE-GUARD: abort the run if any INSERT/UPDATE/DELETE/UPSERT hits a
+  // protected result/verdict table (ledger writes use separate pools and are
+  // allowed). Installed on the MAIN pool through which all drizzle queries flow. ──
+  const { installWriteGuard } = await import("../lib/paired-compare-write-guard.js");
+  installWriteGuard(pool);
+  log(`verdict cache DISABLED (VERDICT_CACHE_ENABLED=0); write-guard ARMED; ledger tag="${LLM_USAGE_TAG}"`);
   const { analyzeCompanyMeasures } = await import("../lib/analyzer.js");
   const storage = await import("../storage.js");
   const { loadPriceTable, lookupPrice, normalizeModelName } = await import("../lib/llm-usage.js");
@@ -219,15 +276,20 @@ async function main() {
   }
 
   // Conservative per-company cost projection: measures × providers × (inputTok+outputTok).
-  function projectCompanyCostUsd(totalCorpusChars: number): number {
+  // `passes` = number of scoring passes for this company (2 = OFF+ON, 3 = +noise arm).
+  function projectCompanyCostUsd(totalCorpusChars: number, passes: number): number {
     // input ≈ evidence pack budget per measure (bounded by EVIDENCE_MAX_CHARS≈45k);
     // use the lesser of the corpus and the pack budget as an upper bound per measure.
     const perMeasureInputChars = Math.min(totalCorpusChars, 45000);
     const inTok = estTokensFromChars(perMeasureInputChars);
     const perCall = (inTok / 1_000_000) * inPerM + (OUTPUT_TOKENS_PER_CALL / 1_000_000) * outPerM;
-    // OFF + ON, each: measures × providers scoring calls.
-    return perCall * measures.length * SCORING_PROVIDERS.length * 2;
+    // each pass: measures × providers scoring calls.
+    return perCall * measures.length * SCORING_PROVIDERS.length * passes;
   }
+
+  // Deterministic noise-arm subset: the first NOISE_ARM_SIZE companies by id.
+  const noiseIds = new Set(companyRows.slice(0, NOISE_ARM_SIZE).map((c) => c.id));
+  log(`noise arm: OFF-again on ${noiseIds.size} companies (ids ${[...noiseIds].join(",") || "none"})`);
 
   let cumulativeCost = results.reduce((s, r) => s + r.projectedCostUsd, 0);
   let stoppedForBudget = false;
@@ -238,7 +300,9 @@ async function main() {
     const docs = await loadFrozenDocs(co.id);
     if (!docs.texts.length) { log(`company ${co.id} ${co.name}: no frozen docs — skipping`); continue; }
     const corpusChars = docs.texts.reduce((s, t) => s + t.length, 0);
-    const projected = projectCompanyCostUsd(corpusChars);
+    const inNoiseArm = noiseIds.has(co.id);
+    const passes = inNoiseArm ? 3 : 2; // OFF + ON (+ OFF-again for the noise arm)
+    const projected = projectCompanyCostUsd(corpusChars, passes);
     if (cumulativeCost + projected > BUDGET_USD) {
       log(`BUDGET STOP: cumulative=$${cumulativeCost.toFixed(2)} + next=$${projected.toFixed(2)} > cap=$${BUDGET_USD}. Stopping cleanly.`);
       stoppedForBudget = true;
@@ -247,6 +311,8 @@ async function main() {
 
     const offRes = await scorePass(co.id, co.name, false, docs);
     const onRes = await scorePass(co.id, co.name, true, docs);
+    // NOISE ARM: a SECOND independent OFF pass (profile identical to the first OFF).
+    const offAgainRes = inNoiseArm ? await scorePass(co.id, co.name, false, docs) : null;
     delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
 
     const off = flattenVerdicts(offRes);
@@ -257,6 +323,21 @@ async function main() {
       const n = onById.get(o.measureId);
       if (n && n.verdict !== o.verdict) {
         changed.push({ measureId: o.measureId, offVerdict: o.verdict, onVerdict: n.verdict, onPassage: firstPassage(onRes, o.measureId) });
+      }
+    }
+
+    // NOISE: off vs off-again disagreements (scorer nondeterminism floor).
+    let offAgain: MeasureVerdict[] | undefined;
+    let noiseChanged: CompanyResult["noiseChanged"] | undefined;
+    if (offAgainRes) {
+      offAgain = flattenVerdicts(offAgainRes);
+      const againById = new Map(offAgain.map((m) => [m.measureId, m]));
+      noiseChanged = [];
+      for (const o of off) {
+        const a = againById.get(o.measureId);
+        if (a && a.verdict !== o.verdict) {
+          noiseChanged.push({ measureId: o.measureId, offVerdict: o.verdict, offAgainVerdict: a.verdict });
+        }
       }
     }
 
@@ -280,18 +361,43 @@ async function main() {
 
     const result: CompanyResult = {
       companyId: co.id, companyName: co.name, off, on, changed, recall, projectedCostUsd: projected,
+      inNoiseArm, offAgain, noiseChanged,
     };
     appendFileSync(checkpointPath, JSON.stringify(result) + "\n");
     results.push(result);
     cumulativeCost += projected;
     processed++;
-    log(`done ${co.id} ${co.name}: ${changed.length} verdicts changed, projected $${projected.toFixed(3)} (cum $${cumulativeCost.toFixed(2)})`);
+    log(`done ${co.id} ${co.name}: ${changed.length} verdicts changed${inNoiseArm ? `, noise ${noiseChanged?.length ?? 0}` : ""}, projected $${projected.toFixed(3)} (cum $${cumulativeCost.toFixed(2)})`);
   }
 
   // ─── write reports ─────────────────────────────────────────────────────────
   // Aggregate: verdicts changed by measure.
   const changedByMeasure = new Map<string, number>();
   for (const r of results) for (const c of r.changed) changedByMeasure.set(c.measureId, (changedByMeasure.get(c.measureId) || 0) + 1);
+
+  // NOISE ARM aggregate: per-measure off-vs-off-again disagreement (scorer noise).
+  const noiseResults = results.filter((r) => r.inNoiseArm && r.offAgain);
+  const noiseCompanies = noiseResults.length;
+  const noiseByMeasure = new Map<string, number>();
+  for (const r of noiseResults) for (const c of r.noiseChanged || []) noiseByMeasure.set(c.measureId, (noiseByMeasure.get(c.measureId) || 0) + 1);
+
+  // Per-measure rates: raw ON-vs-OFF change rate, noise (off-vs-off-again) rate, and
+  // the NET (raw − noise) change rate. Rates are per-company fractions in [0,1].
+  const totalCompanies = results.length || 1;
+  const measureIds = measures.map((m: any) => m.measureId as string);
+  const perMeasure = measureIds.map((mid) => {
+    const rawCount = changedByMeasure.get(mid) || 0;
+    const noiseCount = noiseByMeasure.get(mid) || 0;
+    const rawRate = rawCount / totalCompanies;
+    const noiseRate = noiseCompanies ? noiseCount / noiseCompanies : 0;
+    return { measureId: mid, rawCount, rawRate, noiseCount, noiseRate, netRate: rawRate - noiseRate };
+  });
+  // Overall rates across all (company,measure) cells.
+  const rawTotalChanged = results.reduce((s, r) => s + r.changed.length, 0);
+  const noiseTotalChanged = noiseResults.reduce((s, r) => s + (r.noiseChanged?.length || 0), 0);
+  const rawOverallRate = rawTotalChanged / (totalCompanies * (measureIds.length || 1));
+  const noiseOverallRate = noiseCompanies ? noiseTotalChanged / (noiseCompanies * (measureIds.length || 1)) : 0;
+  const netOverallRate = rawOverallRate - noiseOverallRate;
 
   // C1 recall aggregate over the label set.
   let labelledTotal = 0, retrievedOffTotal = 0, retrievedOnTotal = 0;
@@ -304,7 +410,14 @@ async function main() {
   writeFileSync(join(OUT_DIR, "paired_compare.json"), JSON.stringify({
     framework: FRAMEWORK_ID, companies: results.length, stoppedForBudget,
     cumulativeCostUsd: cumulativeCost, budgetUsd: BUDGET_USD, pricingModel: PRICING_MODEL,
+    verdictCacheDisabled: true, ledgerTag: LLM_USAGE_TAG,
     changedByMeasure: Object.fromEntries(changedByMeasure),
+    noise: {
+      noiseArmSize: NOISE_ARM_SIZE, noiseCompanies,
+      noiseByMeasure: Object.fromEntries(noiseByMeasure),
+      rawOverallRate, noiseOverallRate, netOverallRate,
+      perMeasure,
+    },
     recall: { labelledTotal, retrievedOffTotal, retrievedOnTotal },
     results,
   }, null, 2));
@@ -353,6 +466,21 @@ async function main() {
   for (const c of allChanged.slice(0, 20)) {
     md.push(`- **${c.companyName}** / \`${c.measureId}\`: ${c.offVerdict} → ${c.onVerdict}`);
     if (c.onPassage) md.push(`  - passage (ON): ${c.onPassage.replace(/\n/g, " ")}`);
+  }
+  md.push("");
+  md.push("## (v) Noise arm & net-of-noise change rate");
+  md.push("");
+  md.push(`- verdict cache: **DISABLED** in every arm (VERDICT_CACHE_ENABLED=0); cost-ledger tag: \`${LLM_USAGE_TAG}\``);
+  md.push(`- noise arm: profile OFF run a SECOND time on **${noiseCompanies}** companies (first ${NOISE_ARM_SIZE} by id) to measure scorer nondeterminism.`);
+  md.push("");
+  md.push(`- **raw** ON-vs-OFF change rate (per cell): **${(rawOverallRate * 100).toFixed(2)}%**`);
+  md.push(`- **noise** OFF-vs-OFF-again change rate (per cell): **${(noiseOverallRate * 100).toFixed(2)}%**`);
+  md.push(`- **net** change rate (raw − noise): **${(netOverallRate * 100).toFixed(2)}%**`);
+  md.push("");
+  md.push("| measureId | raw changed | raw rate | noise rate | **net rate** |");
+  md.push("|---|---|---|---|---|");
+  for (const pm of perMeasure) {
+    md.push(`| ${pm.measureId} | ${pm.rawCount} | ${(pm.rawRate * 100).toFixed(1)}% | ${(pm.noiseRate * 100).toFixed(1)}% | **${(pm.netRate * 100).toFixed(1)}%** |`);
   }
   writeFileSync(join(OUT_DIR, "paired_compare.md"), md.join("\n"));
 
