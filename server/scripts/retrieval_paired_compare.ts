@@ -118,6 +118,27 @@ const VALIDATE_COMPANY_ID = process.env.RPC_VALIDATE_COMPANY_ID
   : null;
 // Completed-batch recency window for the default (no RPC_BATCH_ID) universe.
 const COMPLETED_WINDOW_DAYS = parseInt(process.env.RPC_COMPLETED_WINDOW_DAYS || "30", 10);
+// ── PACK-ONLY DIAGNOSTIC MODE (spends NO LLM budget; writes NO verdicts) ───────
+// When RPC_PACK_ONLY=1 the harness builds the OFF and ON evidence packs for each
+// eligible company (analyzeCompanyMeasures with packsOnly:true) and reports, per
+// measure, whether the pack DIFFERS off→on and the primary-disclosure share of the
+// pack passages. It writes ONE JSON array (RPC_PACK_ONLY_OUT, default
+// <OUT_DIR>/pack_diag.json) with a top-level summary. No scoring, no budget, no
+// verdict writes; the write-guard stays armed (read-only vs prod).
+const PACK_ONLY = process.env.RPC_PACK_ONLY === "1";
+const PACK_ONLY_OUT = process.env.RPC_PACK_ONLY_OUT || join(OUT_DIR, "pack_diag.json");
+// Known-skipped company ids (provider errors in the paid run) — excluded from the
+// pack-only universe and from ALL shares/denominators. Overridable via env CSV.
+const PACK_ONLY_SKIP_IDS = new Set(
+  (process.env.RPC_PACK_ONLY_SKIP_IDS || "131,132,135,139,140,141,142,144")
+    .split(",").map((s) => parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n)),
+);
+// Company ids that MUST be covered by the pack-only run even if not in the resumable
+// checkpoint set (Michelin 145 URD, HANMI 129 DART). Overridable via env CSV.
+const PACK_ONLY_FORCE_IDS = new Set(
+  (process.env.RPC_PACK_ONLY_FORCE_IDS || "145,129")
+    .split(",").map((s) => parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n)),
+);
 
 type RecallLabel = { companyId: number; measureIds: string[]; docUrlSubstring?: string };
 
@@ -154,6 +175,28 @@ async function main() {
   if (!process.env.DATABASE_URL) { console.error("DATABASE_URL required"); process.exit(1); }
   if (!WORKSPACE_ID) { console.error("RPC_WORKSPACE_ID required"); process.exit(1); }
   if (!existsSync(OUT_DIR)) mkdirSync(OUT_DIR, { recursive: true });
+
+  // ── FAIL-FAST: refuse to score under mock-provider mode ──────────────────────
+  // If AI_PROVIDER_MODE=mock / LLM_MOCK / MOCK_PROVIDERS is set (e.g. inherited
+  // from a CI/triage shell), every provider is a network-free MockProvider that
+  // returns the non-scoring sentinel — the run would "complete" in minutes, spend
+  // $0, and record all-"Insufficient evidence" verdicts (garbage). Abort BEFORE
+  // scoring rather than produce an invalid paired comparison. Skipped for
+  // RPC_VALIDATE_ONLY and RPC_PACK_ONLY (neither scores, so mock mode is moot).
+  if (!VALIDATE_ONLY && !PACK_ONLY) {
+    const { providerMockModeEnabled } = await import("../lib/ai-providers.js");
+    if (providerMockModeEnabled()) {
+      console.error(
+        "[paired-compare] FATAL: mock-provider mode is ACTIVE " +
+        `(AI_PROVIDER_MODE=${JSON.stringify(process.env.AI_PROVIDER_MODE)} ` +
+        `LLM_MOCK=${JSON.stringify(process.env.LLM_MOCK)} ` +
+        `MOCK_PROVIDERS=${JSON.stringify(process.env.MOCK_PROVIDERS)}). ` +
+        "Every provider would be a non-scoring mock — refusing to run. " +
+        "Relaunch with LLM_MOCK=0 MOCK_PROVIDERS=0 AI_PROVIDER_MODE=live.",
+      );
+      process.exit(3);
+    }
+  }
 
   // ── SAFETY: disable the verdict cache for EVERY arm (reads AND writes) ───────
   // The analyzer honours VERDICT_CACHE_ENABLED (env, default "1"); forcing it off
@@ -431,6 +474,173 @@ async function main() {
     return res;
   }
 
+  // ── PACK-ONLY DIAGNOSTIC (spends NO LLM budget; writes NO verdicts) ──────────
+  // Builds the OFF and ON evidence packs for every eligible company (packsOnly:true
+  // → BM25 packs, NO rescore, NO per-measure LLM scoring) and reports, per measure,
+  // whether the pack differs off→on and each arm's primary-disclosure passage share.
+  // Mirrors VALIDATE_ONLY: returns BEFORE the scoring loop, so zero budget is spent.
+  if (PACK_ONLY) {
+    const { isPrimaryDisclosureTier } = await import("../../shared/retrieval-primary-disclosure.js");
+
+    // topChunks passage shape carried on every built pack.
+    type Passage = { docUrl: string; docTitle: string; seqInDoc: number; score: number; textPreview: string; forced: boolean };
+    type PackDiag = { measureId: string; category?: string; fingerprint?: string; textLen?: number; passageDiagnostics?: { topChunks?: Passage[] } };
+
+    // A measure's passage list (topChunks) for one arm.
+    const chunksOf = (p?: PackDiag): Passage[] =>
+      (p?.passageDiagnostics?.topChunks || []).map((c) => ({
+        docUrl: String(c.docUrl || ""), docTitle: String(c.docTitle || ""),
+        seqInDoc: Number(c.seqInDoc), score: Number(c.score),
+        textPreview: String(c.textPreview || ""), forced: Boolean(c.forced),
+      }));
+    // Identity set of a pack's passages (docUrl + seqInDoc), order-independent.
+    const chunkKeySet = (ch: Passage[]): Set<string> => new Set(ch.map((c) => `${c.docUrl}|${c.seqInDoc}`));
+    const setsEqual = (a: Set<string>, b: Set<string>): boolean => {
+      if (a.size !== b.size) return false;
+      for (const x of a) if (!b.has(x)) return false;
+      return true;
+    };
+    const primaryShare = (ch: Passage[]): number => {
+      if (!ch.length) return 0;
+      const n = ch.filter((c) => isPrimaryDisclosureTier(c.docUrl, c.docTitle)).length;
+      return n / ch.length;
+    };
+    // Michelin URD match: the labelled URD (doc 3581746) has url substring
+    // "michelin-deu-2019-en"; also treat any registration-document title/url as URD.
+    const isUrdPassage = (c: Passage): boolean => {
+      const u = c.docUrl.toLowerCase(), t = c.docTitle.toLowerCase();
+      return u.includes("michelin-deu-2019-en") || /registration[\s_-]*document/i.test(t) || /registration[\s_-]*document/i.test(u);
+    };
+    const isDartPassage = (c: Passage): boolean => {
+      const u = c.docUrl.toLowerCase();
+      return u.includes("englishdart.fss.or.kr") || u.includes("opendart");
+    };
+
+    // Universe for the pack-only run: companies in (checkpoint done ∪ FORCE_IDS),
+    // minus SKIP_IDS, resolved against companyRows for name + anchor batch.
+    const wantIds = new Set<number>([...done, ...PACK_ONLY_FORCE_IDS].filter((id) => !PACK_ONLY_SKIP_IDS.has(id)));
+    const targets = companyRows.filter((c) => wantIds.has(c.id));
+    const foundIds = new Set(targets.map((c) => c.id));
+    const missingWanted = [...wantIds].filter((id) => !foundIds.has(id));
+    if (missingWanted.length) log(`PACK-ONLY WARN: wanted ids not in universe (no anchor batch) — skipping: ${missingWanted.join(",")}`);
+    log(`PACK-ONLY: cap=${DOC_CAP_CHARS} companies=${targets.length} (skip ${[...PACK_ONLY_SKIP_IDS].join(",")}; force ${[...PACK_ONLY_FORCE_IDS].join(",")})`);
+
+    const MICHELIN_ID = 145, HANMI_ID = 129;
+    const URD_MEASURES = ["G1", "A5", "L3"];
+    const perCompany: any[] = [];
+    let peakRssMb = 0;
+
+    const buildPacks = async (companyId: number, companyName: string, profileOn: boolean, docs: Awaited<ReturnType<typeof loadFrozenDocs>>): Promise<Map<string, PackDiag>> => {
+      if (profileOn) process.env.RETRIEVAL_PRIMARY_DISCLOSURE = "1";
+      else delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+      const res = (await analyzeCompanyMeasures({
+        workspaceId: WORKSPACE_ID, companyName, companyId,
+        documentTexts: docs.texts, documentUrls: docs.urls, documentTitles: docs.titles, documentIds: docs.docIds,
+        framework: framework as any, measures: measures as any,
+        packsOnly: true, freshScoring: true, skipFetch: true,
+      } as any)) as any;
+      const m = new Map<string, PackDiag>();
+      for (const p of (res?.packs || []) as PackDiag[]) m.set(p.measureId, p);
+      return m;
+    };
+
+    for (const co of targets) {
+      try {
+        const docs = await loadFrozenDocs(co.id, co.batchId);
+        if (!docs.texts.length) { log(`PACK-ONLY company ${co.id} ${co.name}: no frozen docs (anchor batch ${co.batchId}) — skipping`); continue; }
+        log(`PACK-ONLY company ${co.id} ${co.name}: corpusSource=${docs.corpusSource} docs=${docs.docIds.length} (anchor batch ${co.batchId})`);
+
+        const offPacks = await buildPacks(co.id, co.name, false, docs);
+        const onPacks = await buildPacks(co.id, co.name, true, docs);
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+
+        const rss = process.memoryUsage().rss / (1024 * 1024);
+        if (rss > peakRssMb) peakRssMb = rss;
+
+        // Every measure that appears in either arm.
+        const measureIdsSeen = new Set<string>([...offPacks.keys(), ...onPacks.keys()]);
+        let packsDiffered = 0;
+        let offPrimNum = 0, offPrimDen = 0, onPrimNum = 0, onPrimDen = 0;
+        const perMeasure: any[] = [];
+        const michelinUrdByMeasureOn: Record<string, boolean> = {};
+        let hanmiDartPresentOn = false;
+
+        for (const mid of [...measureIdsSeen].sort()) {
+          const offP = offPacks.get(mid), onP = onPacks.get(mid);
+          const offCh = chunksOf(offP), onCh = chunksOf(onP);
+          const fpDiffers = (offP?.fingerprint ?? null) !== (onP?.fingerprint ?? null);
+          const setDiffers = !setsEqual(chunkKeySet(offCh), chunkKeySet(onCh));
+          const packDiffers = fpDiffers || setDiffers;
+          if (packDiffers) packsDiffered++;
+
+          const offShare = primaryShare(offCh), onShare = primaryShare(onCh);
+          offPrimNum += offCh.filter((c) => isPrimaryDisclosureTier(c.docUrl, c.docTitle)).length; offPrimDen += offCh.length;
+          onPrimNum += onCh.filter((c) => isPrimaryDisclosureTier(c.docUrl, c.docTitle)).length; onPrimDen += onCh.length;
+
+          if (co.id === MICHELIN_ID && URD_MEASURES.includes(mid)) {
+            michelinUrdByMeasureOn[mid] = onCh.some(isUrdPassage);
+          }
+          if (co.id === HANMI_ID && onCh.some(isDartPassage)) hanmiDartPresentOn = true;
+
+          perMeasure.push({
+            measureId: mid, category: onP?.category ?? offP?.category,
+            packDiffers, fpDiffers, setDiffers,
+            offPrimaryShare: offShare, onPrimaryShare: onShare,
+            offPassages: offCh.length, onPassages: onCh.length,
+            offPassageList: offCh.map((c) => ({ docUrl: c.docUrl, docTitle: c.docTitle, primaryDisclosure: isPrimaryDisclosureTier(c.docUrl, c.docTitle), forced: c.forced })),
+            onPassageList: onCh.map((c) => ({ docUrl: c.docUrl, docTitle: c.docTitle, primaryDisclosure: isPrimaryDisclosureTier(c.docUrl, c.docTitle), forced: c.forced })),
+          });
+        }
+
+        const measuresTotal = measureIdsSeen.size;
+        perCompany.push({
+          companyId: co.id, companyName: co.name,
+          corpusSource: docs.corpusSource, corpusDocCount: docs.docIds.length, anchorBatchId: co.batchId,
+          measuresTotal,
+          packsDifferedCount: packsDiffered,
+          packDiffShare: measuresTotal ? packsDiffered / measuresTotal : 0,
+          offPrimaryDisclosureShare: offPrimDen ? offPrimNum / offPrimDen : 0,
+          onPrimaryDisclosureShare: onPrimDen ? onPrimNum / onPrimDen : 0,
+          ...(co.id === MICHELIN_ID ? { michelinUrdByMeasureOn } : {}),
+          ...(co.id === HANMI_ID ? { hanmiDartPresentOn } : {}),
+          perMeasure,
+        });
+        log(`PACK-ONLY done ${co.id} ${co.name}: ${packsDiffered}/${measuresTotal} packs differ; offPrim=${(offPrimDen ? offPrimNum / offPrimDen : 0).toFixed(3)} onPrim=${(onPrimDen ? onPrimNum / onPrimDen : 0).toFixed(3)}`);
+      } catch (e) {
+        log(`PACK-ONLY company ${co.id} ${co.name}: FAILED — ${(e as Error)?.message ?? e} — skipping`);
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+        continue;
+      }
+    }
+
+    // ── top-level summary (excludes skipped ids; they are never in perCompany) ──
+    const totDiffered = perCompany.reduce((s, c) => s + c.packsDifferedCount, 0);
+    const totMeasures = perCompany.reduce((s, c) => s + c.measuresTotal, 0);
+    const meanOffPrimary = perCompany.length ? perCompany.reduce((s, c) => s + c.offPrimaryDisclosureShare, 0) / perCompany.length : 0;
+    const meanOnPrimary = perCompany.length ? perCompany.reduce((s, c) => s + c.onPrimaryDisclosureShare, 0) / perCompany.length : 0;
+    const michelin = perCompany.find((c) => c.companyId === MICHELIN_ID);
+    const hanmi = perCompany.find((c) => c.companyId === HANMI_ID);
+    const summary = {
+      mode: "pack-only",
+      docCapChars: DOC_CAP_CHARS,
+      companies: perCompany.length,
+      skippedIds: [...PACK_ONLY_SKIP_IDS],
+      forcedIds: [...PACK_ONLY_FORCE_IDS],
+      overallPackDiffShare: totMeasures ? totDiffered / totMeasures : 0,
+      meanOffPrimaryDisclosureShare: meanOffPrimary,
+      meanOnPrimaryDisclosureShare: meanOnPrimary,
+      michelinUrdByMeasureOn: michelin ? (michelin.michelinUrdByMeasureOn || {}) : null,
+      hanmiDartPresentOn: hanmi ? Boolean(hanmi.hanmiDartPresentOn) : null,
+      peakRssMb: Math.round(peakRssMb),
+    };
+
+    writeFileSync(PACK_ONLY_OUT, JSON.stringify({ summary, companies: perCompany }, null, 2));
+    log(`PACK-ONLY: wrote ${PACK_ONLY_OUT}`);
+    log(`PACK-ONLY SUMMARY: ${JSON.stringify(summary)}`);
+    delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+    return; // exit before any scoring — zero LLM spend
+  }
+
   // Conservative per-company cost projection: measures × providers × (inputTok+outputTok).
   // `passes` = number of scoring passes for this company (2 = OFF+ON, 3 = +noise arm).
   function projectCompanyCostUsd(totalCorpusChars: number, passes: number): number {
@@ -453,80 +663,86 @@ async function main() {
 
   for (const co of companyRows) {
     if (done.has(co.id)) continue;
-    const docs = await loadFrozenDocs(co.id, co.batchId);
-    if (!docs.texts.length) { log(`company ${co.id} ${co.name}: no frozen docs (anchor batch ${co.batchId}) — skipping`); continue; }
-    log(`company ${co.id} ${co.name}: corpusSource=${docs.corpusSource} docs=${docs.docIds.length} (anchor batch ${co.batchId})`);
-    const corpusChars = docs.texts.reduce((s, t) => s + t.length, 0);
-    const inNoiseArm = noiseIds.has(co.id);
-    const passes = inNoiseArm ? 3 : 2; // OFF + ON (+ OFF-again for the noise arm)
-    const projected = projectCompanyCostUsd(corpusChars, passes);
-    if (cumulativeCost + projected > BUDGET_USD) {
-      log(`BUDGET STOP: cumulative=$${cumulativeCost.toFixed(2)} + next=$${projected.toFixed(2)} > cap=$${BUDGET_USD}. Stopping cleanly.`);
-      stoppedForBudget = true;
-      break;
-    }
-
-    const offRes = await scorePass(co.id, co.name, false, docs);
-    const onRes = await scorePass(co.id, co.name, true, docs);
-    // NOISE ARM: a SECOND independent OFF pass (profile identical to the first OFF).
-    const offAgainRes = inNoiseArm ? await scorePass(co.id, co.name, false, docs) : null;
-    delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
-
-    const off = flattenVerdicts(offRes);
-    const on = flattenVerdicts(onRes);
-    const onById = new Map(on.map((m) => [m.measureId, m]));
-    const changed: CompanyResult["changed"] = [];
-    for (const o of off) {
-      const n = onById.get(o.measureId);
-      if (n && n.verdict !== o.verdict) {
-        changed.push({ measureId: o.measureId, offVerdict: o.verdict, onVerdict: n.verdict, onPassage: firstPassage(onRes, o.measureId) });
+    try {
+      const docs = await loadFrozenDocs(co.id, co.batchId);
+      if (!docs.texts.length) { log(`company ${co.id} ${co.name}: no frozen docs (anchor batch ${co.batchId}) — skipping`); continue; }
+      log(`company ${co.id} ${co.name}: corpusSource=${docs.corpusSource} docs=${docs.docIds.length} (anchor batch ${co.batchId})`);
+      const corpusChars = docs.texts.reduce((s, t) => s + t.length, 0);
+      const inNoiseArm = noiseIds.has(co.id);
+      const passes = inNoiseArm ? 3 : 2; // OFF + ON (+ OFF-again for the noise arm)
+      const projected = projectCompanyCostUsd(corpusChars, passes);
+      if (cumulativeCost + projected > BUDGET_USD) {
+        log(`BUDGET STOP: cumulative=$${cumulativeCost.toFixed(2)} + next=$${projected.toFixed(2)} > cap=$${BUDGET_USD}. Stopping cleanly.`);
+        stoppedForBudget = true;
+        break;
       }
-    }
 
-    // NOISE: off vs off-again disagreements (scorer nondeterminism floor).
-    let offAgain: MeasureVerdict[] | undefined;
-    let noiseChanged: CompanyResult["noiseChanged"] | undefined;
-    if (offAgainRes) {
-      offAgain = flattenVerdicts(offAgainRes);
-      const againById = new Map(offAgain.map((m) => [m.measureId, m]));
-      noiseChanged = [];
+      const offRes = await scorePass(co.id, co.name, false, docs);
+      const onRes = await scorePass(co.id, co.name, true, docs);
+      // NOISE ARM: a SECOND independent OFF pass (profile identical to the first OFF).
+      const offAgainRes = inNoiseArm ? await scorePass(co.id, co.name, false, docs) : null;
+      delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+
+      const off = flattenVerdicts(offRes);
+      const on = flattenVerdicts(onRes);
+      const onById = new Map(on.map((m) => [m.measureId, m]));
+      const changed: CompanyResult["changed"] = [];
       for (const o of off) {
-        const a = againById.get(o.measureId);
-        if (a && a.verdict !== o.verdict) {
-          noiseChanged.push({ measureId: o.measureId, offVerdict: o.verdict, offAgainVerdict: a.verdict });
+        const n = onById.get(o.measureId);
+        if (n && n.verdict !== o.verdict) {
+          changed.push({ measureId: o.measureId, offVerdict: o.verdict, onVerdict: n.verdict, onPassage: firstPassage(onRes, o.measureId) });
         }
       }
-    }
 
-    // C1 recall: of the labelled measures for this company, which retrieved the
-    // labelled primary-disclosure doc (by quote sourceUrl substring) off vs on.
-    let recall: CompanyResult["recall"] | undefined;
-    const label = labelsByCompany.get(co.id);
-    if (label) {
-      const sub = (label.docUrlSubstring || "").toLowerCase();
-      const retrievedIn = (res: Awaited<ReturnType<typeof analyzeCompanyMeasures>>) => {
-        const hit: string[] = [];
-        for (const cat of res.categories || []) for (const m of cat.measures || []) {
-          if (!label.measureIds.includes(m.measureId)) continue;
-          const got = (m.quotes || []).some((q) => (q.sourceUrl || q.source || "").toLowerCase().includes(sub));
-          if (got) hit.push(m.measureId);
+      // NOISE: off vs off-again disagreements (scorer nondeterminism floor).
+      let offAgain: MeasureVerdict[] | undefined;
+      let noiseChanged: CompanyResult["noiseChanged"] | undefined;
+      if (offAgainRes) {
+        offAgain = flattenVerdicts(offAgainRes);
+        const againById = new Map(offAgain.map((m) => [m.measureId, m]));
+        noiseChanged = [];
+        for (const o of off) {
+          const a = againById.get(o.measureId);
+          if (a && a.verdict !== o.verdict) {
+            noiseChanged.push({ measureId: o.measureId, offVerdict: o.verdict, offAgainVerdict: a.verdict });
+          }
         }
-        return hit;
-      };
-      recall = { labelled: label.measureIds, retrievedOff: retrievedIn(offRes), retrievedOn: retrievedIn(onRes) };
-    }
+      }
 
-    const result: CompanyResult = {
-      companyId: co.id, companyName: co.name,
-      corpusSource: docs.corpusSource, corpusDocCount: docs.docIds.length, anchorBatchId: co.batchId,
-      off, on, changed, recall, projectedCostUsd: projected,
-      inNoiseArm, offAgain, noiseChanged,
-    };
-    appendFileSync(checkpointPath, JSON.stringify(result) + "\n");
-    results.push(result);
-    cumulativeCost += projected;
-    processed++;
-    log(`done ${co.id} ${co.name}: ${changed.length} verdicts changed${inNoiseArm ? `, noise ${noiseChanged?.length ?? 0}` : ""}, projected $${projected.toFixed(3)} (cum $${cumulativeCost.toFixed(2)})`);
+      // C1 recall: of the labelled measures for this company, which retrieved the
+      // labelled primary-disclosure doc (by quote sourceUrl substring) off vs on.
+      let recall: CompanyResult["recall"] | undefined;
+      const label = labelsByCompany.get(co.id);
+      if (label) {
+        const sub = (label.docUrlSubstring || "").toLowerCase();
+        const retrievedIn = (res: Awaited<ReturnType<typeof analyzeCompanyMeasures>>) => {
+          const hit: string[] = [];
+          for (const cat of res.categories || []) for (const m of cat.measures || []) {
+            if (!label.measureIds.includes(m.measureId)) continue;
+            const got = (m.quotes || []).some((q) => (q.sourceUrl || q.source || "").toLowerCase().includes(sub));
+            if (got) hit.push(m.measureId);
+          }
+          return hit;
+        };
+        recall = { labelled: label.measureIds, retrievedOff: retrievedIn(offRes), retrievedOn: retrievedIn(onRes) };
+      }
+
+      const result: CompanyResult = {
+        companyId: co.id, companyName: co.name,
+        corpusSource: docs.corpusSource, corpusDocCount: docs.docIds.length, anchorBatchId: co.batchId,
+        off, on, changed, recall, projectedCostUsd: projected,
+        inNoiseArm, offAgain, noiseChanged,
+      };
+      appendFileSync(checkpointPath, JSON.stringify(result) + "\n");
+      results.push(result);
+      cumulativeCost += projected;
+      processed++;
+      log(`done ${co.id} ${co.name}: ${changed.length} verdicts changed${inNoiseArm ? `, noise ${noiseChanged?.length ?? 0}` : ""}, projected $${projected.toFixed(3)} (cum $${cumulativeCost.toFixed(2)})`);
+    } catch (e) {
+      log(`company ${co.id} ${co.name}: FAILED — ${(e as Error)?.message ?? e} — skipping to next company`);
+      delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+      continue;
+    }
   }
 
   // ─── write reports ─────────────────────────────────────────────────────────

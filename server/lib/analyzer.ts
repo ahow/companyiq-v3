@@ -2670,8 +2670,16 @@ export async function analyzeCompanyMeasures(opts: {
   // batch cancel (which discards): on abort the pipeline flushes the partial
   // scores. Inert when absent. Framework/company-agnostic.
   abortCheck?: () => boolean;
+  // DIAGNOSTIC (packs-only): when true, build the evidence packs exactly as today
+  // (BM25 buildEvidencePacksForCategory path) but SKIP the LLM rescore block and
+  // SKIP all per-measure LLM scoring (scoreMeasure). After the category loop the
+  // call returns `{ packsOnly: true, packs: [...] }` — one entry per measure with
+  // { measureId, category, fingerprint, textLen, passageDiagnostics } — BEFORE any
+  // LLM work. Spends NO LLM budget on scoring. When falsy, behaviour is byte-for-
+  // byte unchanged (every new branch below is guarded by `packsOnly`).
+  packsOnly?: boolean;
 }): Promise<AnalysisResult> {
-  const { workspaceId, companyName, companyId, documentIds, framework, measures, temporalContext, freshScoring, issuerProfile, reviewQueue, company, trustedSources, skipFetch, documentCompleteness, boostScoringTokens, abortCheck } = opts;
+  const { workspaceId, companyName, companyId, documentIds, framework, measures, temporalContext, freshScoring, issuerProfile, reviewQueue, company, trustedSources, skipFetch, documentCompleteness, boostScoringTokens, abortCheck, packsOnly } = opts;
   // Opt2 hygiene may reassign these three, so bind them mutably (positionally aligned).
   let { documentTexts, documentUrls, documentTitles } = opts;
 
@@ -3109,6 +3117,17 @@ export async function analyzeCompanyMeasures(opts: {
   let r4EmptyCorpusPacks = 0;
   let r4EmptyCorpusReason = "";
 
+  // DIAGNOSTIC (packs-only): accumulates one entry per measure across ALL categories
+  // when opts.packsOnly is true. Declared unconditionally (an empty array is inert
+  // and changes no behaviour when packsOnly is falsy — it is never read or pushed to).
+  const packsOnlyAccum: Array<{
+    measureId: string;
+    category: string;
+    fingerprint: string | undefined;
+    textLen: number;
+    passageDiagnostics: unknown;
+  }> = [];
+
   for (const [category, categoryMeasures] of categoryMap) {
     // Job-lifecycle F3 (abort-flush) checkpoint: an operator job-abort stops
     // scoring at the start of the next category. Everything scored so far is in
@@ -3156,7 +3175,9 @@ export async function analyzeCompanyMeasures(opts: {
       // measure's YES rule, blending back into a final pack. Framework-agnostic:
       // uses only measure.title/definition/scoringGuidance. See passage-rescore.ts.
       const { rescorePacksForCategory, isRescoreEnabled } = await import("./passage-rescore.js");
-      if (isRescoreEnabled()) {
+      // packs-only: SKIP the LLM rescore (it is an LLM call). The `&& !packsOnly`
+      // only alters the branch when packsOnly is true; falsy → condition unchanged.
+      if (isRescoreEnabled() && !packsOnly) {
         console.log(`[${companyName}] LLM rescoring: ON for ${categoryMeasures.length} measures in category '${category}'`);
         // I74: pass through env-driven budgets rather than hardcoding, so
         // RETRIEVAL_EVIDENCE_MAX_CHARS / RETRIEVAL_EVIDENCE_TOP_K govern both
@@ -4502,6 +4523,23 @@ export async function analyzeCompanyMeasures(opts: {
       return result;
     }
 
+    // DIAGNOSTIC (packs-only): the packs for this category are now built (BM25,
+    // no rescore). Record one diagnostic entry per measure and SKIP all per-measure
+    // LLM scoring for this category. Guarded by packsOnly — inert when falsy.
+    if (packsOnly) {
+      for (const measure of categoryMeasures) {
+        const ep = evidencePacks.find((e) => e.measureId === measure.measureId);
+        packsOnlyAccum.push({
+          measureId: measure.measureId,
+          category,
+          fingerprint: ep?.fingerprint,
+          textLen: (ep?.text || "").length,
+          passageDiagnostics: ep?.passageDiagnostics,
+        });
+      }
+      continue; // skip the scoreMeasure batch loop entirely (no LLM scoring)
+    }
+
     // Process measures in concurrent batches
     for (let i = 0; i < categoryMeasures.length; i += MEASURE_CONCURRENCY) {
       // Job-lifecycle F3 (abort-flush) checkpoint: an operator job-abort stops
@@ -4537,6 +4575,14 @@ export async function analyzeCompanyMeasures(opts: {
     // F3: propagate an abort tripped inside the inner batch loop out of the
     // outer category loop too.
     if (abortedMidRun) break;
+  }
+
+  // DIAGNOSTIC (packs-only): every category's packs are built and recorded. Return
+  // the packs BEFORE any LLM post-processing (summary narrative, governance pass,
+  // re-retrieval) — none of which runs in this mode. Guarded by packsOnly, so when
+  // falsy execution falls through to the normal result assembly unchanged.
+  if (packsOnly) {
+    return { packsOnly: true, packs: packsOnlyAccum } as any;
   }
 
   // ─── Job-lifecycle F3 (abort-flush): minimal partial return ─────────────────
