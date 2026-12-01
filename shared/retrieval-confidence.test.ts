@@ -144,3 +144,120 @@ test("flag2 stays false when no own doc has a known length", () => {
   assert.equal(flags.largestOwnDocumentNotUsed, false);
   assert.equal(flags.ownDocWithLengthCount, 0);
 });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Flag 3: emptyCorpusNoDocuments  +  manifest fallback (no diag sidecar)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// A measure as it appears on an EMPTY-CORPUS result: no diag sidecar, verdict
+// "not_assessed", backfilled true (the 565 batch-2270 signature).
+function emptyCorpusMeasure(): ConfidenceMeasureInput {
+  return { quotes: [], verdict: "not_assessed", backfilled: true };
+}
+
+// (a) Regression: the sidecar path is unchanged and flag3 stays false when the
+//     corpus is non-empty (something was fed).
+test("flag3 sidecar path: emptyCorpusNoDocuments is false when docs were fed (regression)", () => {
+  const flags = computeRetrievalConfidenceFlags({
+    companyDomain: "example.com",
+    documents: [{ url: "https://example.com/ar.pdf", lengthChars: 100000 }],
+    measureScores: [diagMeasure([{ docUrl: "https://example.com/ar.pdf", chunkCount: 3 }])],
+  });
+  assert.equal(flags.computable, true);
+  assert.equal(flags.emptyCorpusNoDocuments, false);
+  assert.equal(flags.noOwnDocumentFound, false);
+  assert.equal(flags.largestOwnDocumentNotUsed, false);
+});
+
+// (c) The empty-corpus case: no sidecar, zero corpus docs, corroborated by
+//     researchStatus.coverage.retrieved == 0. Flag3 fires and the other two are
+//     consistent (noOwn = true because nothing was fed; largestNotUsed = false
+//     because there is no own document at all).
+test("flag3 manifest fallback: empty corpus via coverage.retrieved==0 → flag3 true, others consistent", () => {
+  const flags = computeRetrievalConfidenceFlags({
+    companyDomain: "example.com",
+    documents: [], // empty corpus
+    sourceDocuments: [],
+    publicationRecords: [],
+    measureScores: [emptyCorpusMeasure(), emptyCorpusMeasure()],
+    researchStatus: { coverage: { retrieved: 0 } },
+  });
+  assert.equal(flags.computable, true);
+  assert.equal(flags.emptyCorpusNoDocuments, true);
+  assert.equal(flags.noOwnDocumentFound, true);          // empty corpus ⇒ no own doc fed
+  assert.equal(flags.largestOwnDocumentNotUsed, false);  // no own doc exists to be "not used"
+  assert.equal(flags.fedDocCount, 0);
+});
+
+// (c') The empty-corpus case corroborated ONLY by all-backfilled/not_assessed
+//      measures (no coverage field present) — e.g. a snapshot lacking researchStatus.
+test("flag3 manifest fallback: empty corpus via all-backfilled not_assessed measures", () => {
+  const flags = computeRetrievalConfidenceFlags({
+    companyDomain: "example.com",
+    documents: [],
+    measureScores: [emptyCorpusMeasure(), emptyCorpusMeasure(), emptyCorpusMeasure()],
+    // no researchStatus at all
+  });
+  assert.equal(flags.computable, true);
+  assert.equal(flags.emptyCorpusNoDocuments, true);
+  assert.equal(flags.noOwnDocumentFound, true);
+  assert.equal(flags.largestOwnDocumentNotUsed, false);
+});
+
+// (b) Manifest fallback corpus-doc list: when `documents` is empty but the manifest
+//     carries sourceDocuments, those are used as the corpus — so a NON-empty
+//     manifest corpus is NOT flagged as empty even with retrieved==0 absent.
+test("flag3 manifest fallback: non-empty manifest corpus (no sidecar) is NOT flagged empty", () => {
+  const flags = computeRetrievalConfidenceFlags({
+    companyDomain: "example.com",
+    documents: [],
+    sourceDocuments: [{ url: "https://example.com/ar.pdf", lengthChars: 50000 }],
+    measureScores: [{ quotes: [{ text: "real", source: "AR", sourceUrl: "https://example.com/ar.pdf" }] }],
+    // no diag sidecar, corpus is non-empty, no empty-corpus corroboration
+  });
+  // Not a confirmed empty corpus AND no sidecar to assess usage flags → not computable.
+  assert.equal(flags.computable, false);
+  assert.equal(flags.emptyCorpusNoDocuments, false);
+  assert.equal(flags.noOwnDocumentFound, false);
+  assert.equal(flags.largestOwnDocumentNotUsed, false);
+});
+
+// (d) Truly-insufficient input: no sidecar, non-empty corpus, no corroboration →
+//     computable:false, every boolean false (no false positive).
+test("flag3 no sidecar + no empty-corpus corroboration → not computable, all false", () => {
+  const flags = computeRetrievalConfidenceFlags({
+    companyDomain: "example.com",
+    documents: [{ url: "https://example.com/ar.pdf", lengthChars: 100000 }],
+    measureScores: [{ quotes: [{ text: "real", source: "AR", sourceUrl: "https://example.com/ar.pdf" }] }],
+  });
+  assert.equal(flags.computable, false);
+  assert.equal(flags.emptyCorpusNoDocuments, false);
+  assert.equal(flags.noOwnDocumentFound, false);
+  assert.equal(flags.largestOwnDocumentNotUsed, false);
+});
+
+// Guard: coverage.retrieved==0 but corpus docs ARE present (inconsistent) → the
+// zero-corpus-docs requirement prevents a false empty-corpus positive.
+test("flag3 does not fire when corpus docs exist even if coverage.retrieved==0", () => {
+  const flags = computeRetrievalConfidenceFlags({
+    companyDomain: "example.com",
+    documents: [{ url: "https://example.com/ar.pdf", lengthChars: 100000 }],
+    measureScores: [{ quotes: [{ text: "real", source: "AR", sourceUrl: "https://example.com/ar.pdf" }] }],
+    researchStatus: { coverage: { retrieved: 0 } },
+  });
+  // Corpus is non-empty → emptyCorpus false. No sidecar → usage flags not assessable.
+  assert.equal(flags.emptyCorpusNoDocuments, false);
+  assert.equal(flags.computable, false);
+});
+
+// No company domain still wins: empty corpus but no domain → not computable.
+test("flag3 requires a company domain (no domain → not computable)", () => {
+  const flags = computeRetrievalConfidenceFlags({
+    companyDomain: "",
+    documents: [],
+    measureScores: [emptyCorpusMeasure()],
+    researchStatus: { coverage: { retrieved: 0 } },
+  });
+  assert.equal(flags.computable, false);
+  assert.equal(flags.emptyCorpusNoDocuments, false);
+});
