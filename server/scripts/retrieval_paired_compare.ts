@@ -697,10 +697,11 @@ async function main() {
     const perCompany: any[] = [];
     let peakRssMb = 0;
 
-    // Run gradedPacksOnly (build + re-rank, NO verdict scoring) with profile ON so the
-    // re-ranking fix is active and gradedIncludedDocUrls is populated.
-    const buildGradedPacks = async (companyId: number, companyName: string, docs: Awaited<ReturnType<typeof loadFrozenDocs>>): Promise<Map<string, GradedPack>> => {
-      process.env.RETRIEVAL_PRIMARY_DISCLOSURE = "1"; // re-ranking requires the profile ON
+    // Run gradedPacksOnly (build + re-rank, NO verdict scoring). When on=true the
+    // profile is ON so the re-ranking fix is active; when on=false it reproduces the
+    // OFF (combinedText-rebuild) graded pack — the baseline for the ON-vs-OFF diff.
+    const buildGradedPacks = async (companyId: number, companyName: string, docs: Awaited<ReturnType<typeof loadFrozenDocs>>, on: boolean): Promise<Map<string, GradedPack>> => {
+      if (on) process.env.RETRIEVAL_PRIMARY_DISCLOSURE = "1"; else delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
       const res = (await analyzeCompanyMeasures({
         workspaceId: WORKSPACE_ID, companyName, companyId,
         documentTexts: docs.texts, documentUrls: docs.urls, documentTitles: docs.titles, documentIds: docs.docIds,
@@ -718,7 +719,8 @@ async function main() {
         if (!docs.texts.length) { log(`GRADED-PACKS company ${co.id} ${co.name}: no frozen docs (anchor batch ${co.batchId}) — skipping`); continue; }
         log(`GRADED-PACKS company ${co.id} ${co.name}: corpusSource=${docs.corpusSource} docs=${docs.docIds.length} (anchor batch ${co.batchId})`);
 
-        const gradedPacks = await buildGradedPacks(co.id, co.name, docs);
+        const gradedOff = await buildGradedPacks(co.id, co.name, docs, false);
+        const gradedPacks = await buildGradedPacks(co.id, co.name, docs, true);
         delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
 
         const rss = process.memoryUsage().rss / (1024 * 1024);
@@ -733,11 +735,20 @@ async function main() {
           if (co.id === MICHELIN_ID && URD_MEASURES.includes(mid)) {
             michelinUrdByMeasure[mid] = urdPresent;
           }
+          // ON-vs-OFF graded-pack diff: set inequality of included doc urls.
+          const offGp = gradedOff.get(mid);
+          const offIncluded = offGp && Array.isArray(offGp.includedDocUrls) ? offGp.includedDocUrls : [];
+          const offSet = new Set(offIncluded.map((u) => (u || "").toLowerCase()));
+          const onSet = new Set(included.map((u) => (u || "").toLowerCase()));
+          let differsOnVsOff = offSet.size !== onSet.size;
+          if (!differsOnVsOff) { for (const u of onSet) if (!offSet.has(u)) { differsOnVsOff = true; break; } }
           perMeasure.push({
             measureId: mid, category: gp.category,
             fingerprint: gp.fingerprint ?? null,
             textLen: gp.textLen ?? 0, chunkCount: gp.chunkCount ?? 0,
             includedDocCount: included.length,
+            offIncludedDocCount: offIncluded.length,
+            differsOnVsOff,
             urdPresent,
             includedDocUrls: included,
           });
@@ -759,10 +770,23 @@ async function main() {
     }
 
     const michelin = perCompany.find((c) => c.companyId === MICHELIN_ID);
+    // ── RESUME GATE ────────────────────────────────────────────────────────────
+    // (1) graded packs differ ON-vs-OFF for >=20% of measures, AND (2) the Michelin
+    // URD reaches the graded G1/A5/L3 packs. Both must hold to resume the 55-company
+    // run. Shares are measure-weighted across all covered companies.
+    let measuresTotal = 0, measuresDiffer = 0;
+    for (const c of perCompany) for (const m of c.perMeasure) { measuresTotal++; if (m.differsOnVsOff) measuresDiffer++; }
+    const differShare = measuresTotal ? measuresDiffer / measuresTotal : 0;
+    const michelinUrd = michelin ? (michelin.michelinUrdByMeasure || {}) : {};
+    const urdInG1A5L3 = URD_MEASURES.some((m) => michelinUrd[m] === true);
     const summary = {
       mode: "graded-packs",
       docCapChars: DOC_CAP_CHARS,
       companies: perCompany.length,
+      measuresTotal, measuresDiffer, differShare: Number(differShare.toFixed(4)),
+      gateDifferGE20pct: differShare >= 0.20,
+      gateUrdInG1A5L3: urdInG1A5L3,
+      gatePass: differShare >= 0.20 && urdInG1A5L3,
       skippedIds: [...GRADED_PACKS_SKIP_IDS],
       forcedIds: [...GRADED_PACKS_FORCE_IDS],
       runTag: LLM_USAGE_TAG,
