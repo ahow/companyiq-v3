@@ -108,13 +108,32 @@ const NOISE_ARM_SIZE = Math.max(0, parseInt(process.env.RPC_NOISE_ARM_SIZE || "1
 // Experiment tag applied to every cost-ledger row this harness causes (byte-stable
 // no-op in the ledger writers when empty). Honours a pre-set LLM_USAGE_TAG.
 const LLM_USAGE_TAG = process.env.LLM_USAGE_TAG || "experiment:retrieval_paired_compare";
+// READ-ONLY VALIDATION MODE (spends NO LLM budget). When RPC_VALIDATE_ONLY=1 the
+// harness resolves the company universe + each company's frozen corpus and PRINTS
+// the corpus source + doc count, then exits WITHOUT scoring. If RPC_VALIDATE_COMPANY_ID
+// is set it validates just that one company; otherwise it logs the universe shape.
+const VALIDATE_ONLY = process.env.RPC_VALIDATE_ONLY === "1";
+const VALIDATE_COMPANY_ID = process.env.RPC_VALIDATE_COMPANY_ID
+  ? parseInt(process.env.RPC_VALIDATE_COMPANY_ID, 10)
+  : null;
+// Completed-batch recency window for the default (no RPC_BATCH_ID) universe.
+const COMPLETED_WINDOW_DAYS = parseInt(process.env.RPC_COMPLETED_WINDOW_DAYS || "30", 10);
 
 type RecallLabel = { companyId: number; measureIds: string[]; docUrlSubstring?: string };
+
+// Which data path produced a company's frozen corpus (recorded per company for the
+// fidelity section of the report). 'accepted_fallback' = DEGRADED (first-party only).
+type CorpusSource = "batch_corpus" | "corpusHash" | "sourceDocuments" | "accepted_fallback";
 
 type MeasureVerdict = { measureId: string; verdict: string; score: number };
 type CompanyResult = {
   companyId: number;
   companyName: string;
+  // Fidelity provenance: which data path produced the frozen corpus, and how many
+  // documents it fed to BOTH arms. 'accepted_fallback' marks a DEGRADED company.
+  corpusSource?: CorpusSource;
+  corpusDocCount?: number;
+  anchorBatchId?: number;
   off: MeasureVerdict[];
   on: MeasureVerdict[];
   changed: Array<{ measureId: string; offVerdict: string; onVerdict: string; onPassage?: string }>;
@@ -172,25 +191,50 @@ async function main() {
   const measures = await storage.getFrameworkMeasures(FRAMEWORK_ID);
   if (!measures.length) { console.error(`framework ${FRAMEWORK_ID} has no measures`); process.exit(1); }
 
-  // Companies: the fw26 batch (restrict to a batch if given, else all workspace
-  // companies that have a frozen corpus for this framework).
-  let companyRows: Array<{ id: number; name: string }>;
+  // ── COMPANY UNIVERSE ─────────────────────────────────────────────────────────
+  // Each company is anchored to ONE framework-26 batch; that batch's frozen fed
+  // corpus (batch_corpus) is what BOTH arms re-score over, so OFF reproduces the
+  // production run exactly. Every company carries its anchor batchId so
+  // loadFrozenDocs reads the RIGHT per-(batch,company) frozen set.
+  //
+  //   • RPC_BATCH_ID set  → every selected company is anchored to that one batch
+  //     (the legacy single-batch path, preserved).
+  //   • RPC_BATCH_ID unset → select the universe of fw26 companies COMPLETED in the
+  //     last COMPLETED_WINDOW_DAYS days. Only status='completed' batch_runs are
+  //     considered (cancelled batches are EXCLUDED — a cancelled 50-job batch with
+  //     partial completions must not pollute the universe). Each company is anchored
+  //     to its LATEST completed batch (greatest completed_at, tie-break greatest id).
+  let companyRows: Array<{ id: number; name: string; batchId: number }>;
   if (BATCH_ID) {
     const r = await db.execute(sql`
       SELECT DISTINCT c.id AS id, c.name AS name
       FROM analysis_jobs j JOIN companies c ON c.id = j.company_id
       WHERE j.batch_id = ${BATCH_ID} ORDER BY c.id ASC`);
-    companyRows = (r.rows as any[]).map((x) => ({ id: Number(x.id), name: String(x.name) }));
+    companyRows = (r.rows as any[]).map((x) => ({ id: Number(x.id), name: String(x.name), batchId: BATCH_ID }));
   } else {
     const r = await db.execute(sql`
-      SELECT c.id AS id, c.name AS name FROM companies c
-      WHERE c.workspace_id = ${WORKSPACE_ID}
-        AND EXISTS (SELECT 1 FROM frozen_corpus_snapshot f
-                    WHERE f.company_id = c.id AND f.framework_id = ${FRAMEWORK_ID})
+      WITH completed_batches AS (
+        SELECT br.id AS batch_id, br.completed_at
+        FROM batch_runs br
+        WHERE br.framework_id = ${FRAMEWORK_ID}
+          AND br.status = 'completed'
+          AND br.completed_at IS NOT NULL
+          AND br.completed_at > now() - (${COMPLETED_WINDOW_DAYS} || ' days')::interval
+      ),
+      anchor AS (
+        SELECT j.company_id AS company_id,
+               (ARRAY_AGG(cb.batch_id ORDER BY cb.completed_at DESC, cb.batch_id DESC))[1] AS batch_id
+        FROM completed_batches cb
+        JOIN analysis_jobs j ON j.batch_id = cb.batch_id
+        GROUP BY j.company_id
+      )
+      SELECT c.id AS id, c.name AS name, a.batch_id AS batch_id
+      FROM anchor a JOIN companies c ON c.id = a.company_id
       ORDER BY c.id ASC`);
-    companyRows = (r.rows as any[]).map((x) => ({ id: Number(x.id), name: String(x.name) }));
+    companyRows = (r.rows as any[]).map((x) => ({ id: Number(x.id), name: String(x.name), batchId: Number(x.batch_id) }));
   }
-  log(`framework=${FRAMEWORK_ID} companies=${companyRows.length} measures=${measures.length} providers=${SCORING_PROVIDERS.join("/")} budget=$${BUDGET_USD}`);
+  const distinctAnchorBatches = new Set(companyRows.map((c) => c.batchId));
+  log(`framework=${FRAMEWORK_ID} companies=${companyRows.length} anchorBatches=${distinctAnchorBatches.size} measures=${measures.length} providers=${SCORING_PROVIDERS.join("/")} budget=$${BUDGET_USD}`);
 
   // Recall labels (C1).
   let recallLabels: RecallLabel[] = [];
@@ -212,26 +256,131 @@ async function main() {
     log(`resuming: ${done.size} companies already done`);
   }
 
-  // Load the FROZEN corpus for a company (document ids + bodies), never re-fetch.
-  async function loadFrozenDocs(companyId: number) {
-    const frozen = await storage.getFrozenCorpus(companyId, FRAMEWORK_ID);
-    const contentMap = await storage.getAcceptedDocContentMap(companyId, DOC_CAP_CHARS);
-    const ids = frozen.length ? frozen.map((f) => f.documentId) : [...contentMap.keys()];
+  // Load the FROZEN FED corpus for a company anchored to a SPECIFIC batch, never
+  // re-fetch. This is the exact document set production fed the grader for that run,
+  // so BOTH arms (OFF and ON) retrieve over the real corpus and OFF reproduces the
+  // production verdict. Read-only. Resolution order (first non-empty wins):
+  //   (a) batch_corpus(batch_id, company_id) — the authoritative frozen fed set.
+  //   (b) detail_gz for (ar.batch_id=batchId, arc.company_id=companyId): decompress,
+  //       read corpusHash (CSV of doc ids); if absent/empty, match sourceDocuments[].url
+  //       → documents.url for this company to resolve ids.
+  //   (c) LAST RESORT: getAcceptedDocContentMap (first-party-only accepted docs) —
+  //       DEGRADED fidelity; logged loudly so it is visible in the run log.
+  // Bodies are always loaded lazily BY ID from document_content (OOM-safe), capped
+  // at DOC_CAP_CHARS; ids with no body (>50 chars) are skipped.
+  async function loadFrozenDocs(
+    companyId: number,
+    batchId: number,
+  ): Promise<{ texts: string[]; urls: string[]; titles: string[]; docIds: number[]; corpusSource: CorpusSource; corpusDocCount: number }> {
+    let ids: number[] = [];
+    let corpusSource: CorpusSource = "batch_corpus";
+
+    // (a) Primary: the batch's frozen fed document set.
+    const bc = await db.execute(sql`
+      SELECT document_id FROM batch_corpus
+      WHERE batch_id = ${batchId} AND company_id = ${companyId}
+      ORDER BY document_id ASC`);
+    ids = (bc.rows as any[]).map((r) => Number(r.document_id)).filter((n) => Number.isFinite(n));
+    if (ids.length) {
+      corpusSource = "batch_corpus";
+    } else {
+      // (b) Fallback: reconstruct from the per-company detail JSON (how the
+      // prevalence run rebuilt corpora when batch_corpus was empty).
+      const det = await db.execute(sql`
+        SELECT arc.detail_gz AS detail_gz
+        FROM analysis_result_companies arc
+        JOIN analysis_results ar ON ar.id = arc.result_id
+        WHERE ar.batch_id = ${batchId} AND arc.company_id = ${companyId}
+        LIMIT 1`);
+      if ((det.rows as any[]).length) {
+        try {
+          const { gunzipSync } = await import("node:zlib");
+          const buf = (det.rows[0] as any).detail_gz as Buffer;
+          const detail = JSON.parse(gunzipSync(buf).toString("utf8"));
+          const ch = typeof detail?.corpusHash === "string" ? detail.corpusHash : "";
+          const hashIds = ch
+            .split(",")
+            .map((s: string) => parseInt(s.trim(), 10))
+            .filter((n: number) => Number.isFinite(n));
+          if (hashIds.length) {
+            ids = hashIds;
+            corpusSource = "corpusHash";
+          } else if (Array.isArray(detail?.sourceDocuments) && detail.sourceDocuments.length) {
+            const srcUrls = detail.sourceDocuments
+              .map((d: any) => String(d?.url || ""))
+              .filter(Boolean);
+            if (srcUrls.length) {
+              const urlArr = sql`ARRAY[${sql.join(srcUrls.map((u: string) => sql`${u}`), sql`, `)}]::text[]`;
+              const um = await db.execute(sql`
+                SELECT id FROM documents
+                WHERE company_id = ${companyId} AND url = ANY(${urlArr})`);
+              ids = (um.rows as any[]).map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
+              if (ids.length) corpusSource = "sourceDocuments";
+            }
+          }
+        } catch (e) {
+          log(`WARN company ${companyId} batch ${batchId}: detail_gz decode failed (${(e as Error).message})`);
+        }
+      }
+    }
+
+    // (c) Last resort: first-party-only accepted docs — DEGRADED fidelity.
+    if (!ids.length) {
+      const contentMap = await storage.getAcceptedDocContentMap(companyId, DOC_CAP_CHARS);
+      ids = [...contentMap.keys()];
+      corpusSource = "accepted_fallback";
+      log(`WARNING: company ${companyId} running on FIRST-PARTY-ONLY accepted docs (DEGRADED fidelity) — no batch_corpus / corpusHash / sourceDocuments resolved for anchor batch ${batchId}. OFF will NOT reproduce the production fed pack for this company.`);
+    }
+
     const texts: string[] = [], urls: string[] = [], titles: string[] = [], docIds: number[] = [];
-    // url/title metadata for the frozen ids.
-    const meta = await db.execute(sql`
-      SELECT id, url, title FROM documents WHERE id = ANY(${ids as any}::int[])`);
-    const metaById = new Map<number, { url: string; title: string }>();
-    for (const m of meta.rows as any[]) metaById.set(Number(m.id), { url: m.url || "", title: m.title || "" });
+    if (!ids.length) return { texts, urls, titles, docIds, corpusSource, corpusDocCount: 0 };
+
+    // Load url/title + body BY ID (OOM-safe; body capped), exactly as before. The
+    // body source is the same COALESCE(dc.content, d.content) the pipeline uses.
+    const idArr = sql`ARRAY[${sql.join(ids.map((i) => sql`${i}`), sql`, `)}]::int[]`;
+    const rows = await db.execute(sql`
+      SELECT d.id AS id, d.url AS url, d.title AS title,
+             LEFT(COALESCE(dc.content, d.content), ${DOC_CAP_CHARS}) AS content
+      FROM documents d
+      LEFT JOIN document_content dc ON dc.id = d.content_id
+      WHERE d.id = ANY(${idArr})`);
+    const byId = new Map<number, { url: string; title: string; content: string | null }>();
+    for (const r of rows.rows as any[]) {
+      byId.set(Number(r.id), { url: r.url || "", title: r.title || "", content: typeof r.content === "string" ? r.content : null });
+    }
     for (const id of ids) {
-      const body = contentMap.get(id);
-      if (!body) continue;
+      const r = byId.get(id);
+      const body = r?.content;
+      if (!body || body.length <= 50) continue; // skip ids with no usable body (>50 chars)
       texts.push(body);
-      urls.push(metaById.get(id)?.url || "");
-      titles.push(metaById.get(id)?.title || "");
+      urls.push(r?.url || "");
+      titles.push(r?.title || "");
       docIds.push(id);
     }
-    return { texts, urls, titles, docIds };
+    return { texts, urls, titles, docIds, corpusSource, corpusDocCount: docIds.length };
+  }
+
+  // ── READ-ONLY VALIDATION (spends NO LLM budget) ──────────────────────────────
+  // Resolves the universe and/or a single company's frozen corpus and prints the
+  // corpus source + doc count, then EXITS WITHOUT scoring. This is the pre-paid-run
+  // fidelity check (e.g. MICHELIN must load 68 docs from 'batch_corpus', not 36).
+  if (VALIDATE_ONLY) {
+    log(`VALIDATE-ONLY: universe companies=${companyRows.length}, distinct anchor batches=${distinctAnchorBatches.size}`);
+    for (const co of companyRows.slice(0, 60)) {
+      log(`  universe company id=${co.id} name="${co.name}" anchorBatch=${co.batchId}`);
+    }
+    if (VALIDATE_COMPANY_ID != null) {
+      const co = companyRows.find((c) => c.id === VALIDATE_COMPANY_ID);
+      const batchId = co ? co.batchId : BATCH_ID;
+      if (batchId == null) {
+        log(`VALIDATE company ${VALIDATE_COMPANY_ID}: NOT in universe and no RPC_BATCH_ID set — cannot resolve an anchor batch.`);
+      } else {
+        const docs = await loadFrozenDocs(VALIDATE_COMPANY_ID, batchId);
+        log(`VALIDATE company ${VALIDATE_COMPANY_ID}: anchorBatch=${batchId} corpusSource=${docs.corpusSource} docCount=${docs.docIds.length}`);
+      }
+    }
+    delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+    return; // exit before any scoring — zero LLM spend
   }
 
   function flattenVerdicts(res: Awaited<ReturnType<typeof analyzeCompanyMeasures>>): MeasureVerdict[] {
@@ -297,8 +446,9 @@ async function main() {
 
   for (const co of companyRows) {
     if (done.has(co.id)) continue;
-    const docs = await loadFrozenDocs(co.id);
-    if (!docs.texts.length) { log(`company ${co.id} ${co.name}: no frozen docs — skipping`); continue; }
+    const docs = await loadFrozenDocs(co.id, co.batchId);
+    if (!docs.texts.length) { log(`company ${co.id} ${co.name}: no frozen docs (anchor batch ${co.batchId}) — skipping`); continue; }
+    log(`company ${co.id} ${co.name}: corpusSource=${docs.corpusSource} docs=${docs.docIds.length} (anchor batch ${co.batchId})`);
     const corpusChars = docs.texts.reduce((s, t) => s + t.length, 0);
     const inNoiseArm = noiseIds.has(co.id);
     const passes = inNoiseArm ? 3 : 2; // OFF + ON (+ OFF-again for the noise arm)
@@ -360,7 +510,9 @@ async function main() {
     }
 
     const result: CompanyResult = {
-      companyId: co.id, companyName: co.name, off, on, changed, recall, projectedCostUsd: projected,
+      companyId: co.id, companyName: co.name,
+      corpusSource: docs.corpusSource, corpusDocCount: docs.docIds.length, anchorBatchId: co.batchId,
+      off, on, changed, recall, projectedCostUsd: projected,
       inNoiseArm, offAgain, noiseChanged,
     };
     appendFileSync(checkpointPath, JSON.stringify(result) + "\n");
@@ -423,13 +575,13 @@ async function main() {
   }, null, 2));
 
   // CSV
-  const csv = ["companyId,companyName,measureId,offVerdict,onVerdict,changed"];
+  const csv = ["companyId,companyName,anchorBatchId,corpusSource,corpusDocCount,measureId,offVerdict,onVerdict,changed"];
   for (const r of results) {
     const onById = new Map(r.on.map((m) => [m.measureId, m]));
     for (const o of r.off) {
       const n = onById.get(o.measureId);
       const changed = n && n.verdict !== o.verdict ? "1" : "0";
-      csv.push(`${r.companyId},${JSON.stringify(r.companyName)},${o.measureId},${o.verdict},${n?.verdict ?? ""},${changed}`);
+      csv.push(`${r.companyId},${JSON.stringify(r.companyName)},${r.anchorBatchId ?? ""},${r.corpusSource ?? ""},${r.corpusDocCount ?? ""},${o.measureId},${o.verdict},${n?.verdict ?? ""},${changed}`);
     }
   }
   writeFileSync(join(OUT_DIR, "paired_compare.csv"), csv.join("\n"));
@@ -460,6 +612,23 @@ async function main() {
   md.push("| companyId | company | projected $ |");
   md.push("|---|---|---|");
   for (const r of results) md.push(`| ${r.companyId} | ${r.companyName} | ${r.projectedCostUsd.toFixed(3)} |`);
+  md.push("");
+  md.push("## (iii-b) Corpus fidelity (source of each company's frozen fed set)");
+  md.push("");
+  const bySource = new Map<string, number>();
+  for (const r of results) bySource.set(r.corpusSource || "unknown", (bySource.get(r.corpusSource || "unknown") || 0) + 1);
+  md.push("| corpus source | companies |");
+  md.push("|---|---|");
+  for (const [s, n] of [...bySource.entries()].sort((a, b) => b[1] - a[1])) md.push(`| ${s} | ${n} |`);
+  const degraded = results.filter((r) => r.corpusSource === "accepted_fallback");
+  if (degraded.length) {
+    md.push("");
+    md.push(`> ⚠️ **${degraded.length} companies ran on DEGRADED first-party-only corpora** (accepted_fallback): ${degraded.map((r) => `${r.companyName} (${r.companyId})`).join(", ")}`);
+  }
+  md.push("");
+  md.push("| companyId | company | anchor batch | corpus source | docs |");
+  md.push("|---|---|---|---|---|");
+  for (const r of results) md.push(`| ${r.companyId} | ${r.companyName} | ${r.anchorBatchId ?? ""} | ${r.corpusSource ?? ""} | ${r.corpusDocCount ?? ""} |`);
   md.push("");
   md.push("## (iv) Sample of up to 20 changed verdicts with driving passages");
   md.push("");
