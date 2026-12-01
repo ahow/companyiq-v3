@@ -32,6 +32,7 @@ import {
   requestAbortSignal,
 } from "./lifecycle-fence.js";
 import { isIsolatedChild, remoteAcquire, remoteRelease } from "./isolation-ipc.js";
+import { alertOnOpenRouterError } from "./openrouter-alert.js";
 
 // ─── Key Collection Helper ───────────────────────────────────────────────────
 
@@ -1303,6 +1304,10 @@ export async function completeScoring(
         }
         scoringReqLog(ctx, "settle", { provider: fallback.name, role: "fallback", callType, measureId, outcome: "error", ms: Date.now() - t0, reason: String(error?.message || error) });
         const fbClass = classifyProviderError(error);
+        // Fire-and-forget openrouter credit/auth-error alert (never awaited, never
+        // throws into the scoring path). No-op unless this is an openrouter
+        // provider AND the error is a 402/credit or 401/403/auth failure.
+        if (fallback.family === "openrouter") void alertOnOpenRouterError(error);
         if (fbClass === "rate_limited") noteRateLimited();
         errors.push(`${fallback.name}[${fbClass}]: ${error.message || 'unknown error'}`);
         lastFailureClass = fbClass;
@@ -1385,6 +1390,7 @@ async function completeWithFallbackInner(
       };
     } catch (error: any) {
       if (signal && isScoringCancellation(error, signal)) throw isLifecycleCancelledError(error) ? error : cancellationFromSignal(signal, `fallback-inner:${fallback.name}`);
+      if (fallback.family === "openrouter") void alertOnOpenRouterError(error);
       const msg = `${fallback.name}: ${error.message || error.response?.data?.error?.message || 'unknown error'}`;
       errors.push(msg);
       console.warn(`[AI] Fallback ${msg}`);
