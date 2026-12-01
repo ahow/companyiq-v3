@@ -68,6 +68,22 @@ import { deriveAliases } from "./issuer-resolver.js";
 import { ABOUTNESS_ENABLED, ABOUTNESS_DEPRIORITIZE_WEIGHT, scoreAboutness, setAboutnessDocWeights, isCompetitorDominated, type AboutnessResult } from "./aboutness.js";
 import type { Company, Framework, FrameworkMeasure } from "../../shared/schema.js";
 
+// DOMAIN_PSL_ANCHORING (default OFF). Gates ONLY the live pipeline's own-site /
+// own-domain ANCHOR resolution (how `company.domain` is turned into the anchor
+// used for discovery own-site fetching and own-document corpus filtering). When
+// the flag is NOT exactly "true", the pipeline reproduces the pre-#79 naive
+// behaviour EXACTLY (lowercase + strip a leading "www."), so no verdict/behaviour
+// changes. When set to "true", the anchor is resolved to the registrable domain
+// (eTLD+1) via the Public Suffix List, fixing mis-anchoring under multi-label
+// public suffixes (co.uk, com.qa, com.hk, com.mx, ...).
+//
+// This flag does NOT gate the additive retrieval-confidence flag that marks
+// invalid / bare-public-suffix domains (computed in shared/retrieval-confidence.ts
+// and wired in server/routes/api.ts) — that diagnostic stays live unconditionally.
+function domainPslAnchoringEnabled(): boolean {
+  return process.env.DOMAIN_PSL_ANCHORING === "true";
+}
+
 /**
  * FIX 2 — build the issuerProfileSummary sidecar. Pure/deterministic and
  * exported so it can be unit-tested in isolation.
@@ -798,17 +814,24 @@ async function runFetchPhase(opts: {
   // third-party PDFs that merely mention the company (e.g. Proteus training
   // material) as third_party. The pre-U17 hostname-only rule mis-tagged the
   // former as third_party (under-scoring) and accepted the latter (crowd-out).
-  // PSL-aware: resolve the stored domain to its registrable domain (eTLD+1). A
-  // bare public suffix ("com.qa"), malformed, or empty value yields "" and is
-  // flagged — so own-site anchoring falls back to the un-anchored path instead
-  // of silently matching an entire TLD.
-  const parsedCompanyDomain = parseRegistrableDomain(company.domain);
-  const companyDomainLower = parsedCompanyDomain.registrable ?? "";
-  if (company.domain && !parsedCompanyDomain.valid) {
-    console.warn(
-      `[domain] company ${(company as any).id ?? "?"} has an invalid stored domain ${JSON.stringify(company.domain)} ` +
-        `(${parsedCompanyDomain.reason}); own-site anchoring disabled for this run.`,
-    );
+  // Own-site anchor. Gated by DOMAIN_PSL_ANCHORING (default OFF):
+  //  - ON  : resolve the stored domain to its registrable domain (eTLD+1) via the
+  //          PSL. A bare public suffix ("com.qa"), malformed, or empty value
+  //          yields "" and is flagged — so own-site anchoring falls back to the
+  //          un-anchored path instead of silently matching an entire TLD.
+  //  - OFF : pre-#79 naive behaviour EXACTLY (lowercase + strip a leading www.).
+  let companyDomainLower: string;
+  if (domainPslAnchoringEnabled()) {
+    const parsedCompanyDomain = parseRegistrableDomain(company.domain);
+    companyDomainLower = parsedCompanyDomain.registrable ?? "";
+    if (company.domain && !parsedCompanyDomain.valid) {
+      console.warn(
+        `[domain] company ${(company as any).id ?? "?"} has an invalid stored domain ${JSON.stringify(company.domain)} ` +
+          `(${parsedCompanyDomain.reason}); own-site anchoring disabled for this run.`,
+      );
+    }
+  } else {
+    companyDomainLower = (company.domain || "").replace(/^www\./, "").toLowerCase();
   }
   const relatedDomainsLower = ((company as any).relatedDomains || (company as any).related_domains || [])
     .map((d: string) => (d || "").replace(/^www\./, "").toLowerCase())
@@ -1322,7 +1345,11 @@ async function runFetchPhase(opts: {
 
   // Step 4: Fetch ALL accepted documents — loop until EVERY doc is resolved (ok or dead)
   // Analysis will NOT start until zero documents remain in "pending" status.
-  const companyDomain = parseRegistrableDomain(company.domain).registrable ?? "";
+  // Own-site anchor — gated by DOMAIN_PSL_ANCHORING (default OFF). ON: PSL
+  // registrable domain; OFF: pre-#79 naive (lowercase + strip leading www.).
+  const companyDomain = domainPslAnchoringEnabled()
+    ? parseRegistrableDomain(company.domain).registrable ?? ""
+    : company.domain?.replace(/^www\./, "").toLowerCase() || "";
 
   // Fix 4 (Fetch Stability) + Fix 3 (Content-Drift Closure):
   // Before re-fetching, check if any pending docs already have content in the
@@ -3235,7 +3262,11 @@ async function runAnalyzePhase(opts: {
   // set to "false" to disable the exclusion and fall back to the old
   // pre-U17 behaviour of loading every accepted document.
   const provenanceFilterEnabled = process.env.U17_PROVENANCE_FILTER !== "false";
-  const companyDomainForCorpus = parseRegistrableDomain(company?.domain).registrable ?? "";
+  // Own-document corpus anchor — gated by DOMAIN_PSL_ANCHORING (default OFF). ON:
+  // PSL registrable domain; OFF: pre-#79 naive (lowercase + strip leading www.).
+  const companyDomainForCorpus = domainPslAnchoringEnabled()
+    ? parseRegistrableDomain(company?.domain).registrable ?? ""
+    : (company?.domain || "").replace(/^www\./, "").toLowerCase();
   const relatedDomainsForCorpus = ((company as any)?.relatedDomains || (company as any)?.related_domains || [])
     .map((d: string) => (d || "").replace(/^www\./, "").toLowerCase())
     .filter(Boolean);
