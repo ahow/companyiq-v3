@@ -140,6 +140,29 @@ const PACK_ONLY_FORCE_IDS = new Set(
     .split(",").map((s) => parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n)),
 );
 
+// ── GRADED-PACKS DIAGNOSTIC MODE (RUNS re-ranking; writes NO verdicts) ──────────
+// When RPC_GRADED_PACKS=1 the harness runs the FULL pack build + LLM rescore
+// (re-ranking) pass with the profile ON (RETRIEVAL_PRIMARY_DISCLOSURE=1) for each
+// checkpoint company (analyzeCompanyMeasures with gradedPacksOnly:true), then STOPS
+// before any per-measure verdict scoring. Unlike RPC_PACK_ONLY this DOES spend LLM
+// budget on the rescore pass (so the fail-fast mock-guard stays armed), but it spends
+// ZERO verdict-scoring budget and is read-only w.r.t. analysis_results. It reports,
+// per company/measure, the graded (re-ranked) pack and whether the Michelin URD
+// (doc 3581746 / url substring "michelin-deu-2019-en") reached the graded G1/A5/L3
+// packs. Honours run_tag (LLM_USAGE_TAG), verdict-cache OFF, and the #76 write-guard.
+const GRADED_PACKS = process.env.RPC_GRADED_PACKS === "1";
+const GRADED_PACKS_OUT = process.env.RPC_GRADED_PACKS_OUT || join(OUT_DIR, "graded_packs_diag.json");
+// Same skip/force universe controls as PACK_ONLY (default: cover the 15 checkpoint
+// companies ∪ force ids, minus the known-skipped provider-error ids).
+const GRADED_PACKS_SKIP_IDS = new Set(
+  (process.env.RPC_GRADED_PACKS_SKIP_IDS || "131,132,135,139,140,141,142,144")
+    .split(",").map((s) => parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n)),
+);
+const GRADED_PACKS_FORCE_IDS = new Set(
+  (process.env.RPC_GRADED_PACKS_FORCE_IDS || "145,129")
+    .split(",").map((s) => parseInt(s.trim(), 10)).filter((n) => Number.isFinite(n)),
+);
+
 type RecallLabel = { companyId: number; measureIds: string[]; docUrlSubstring?: string };
 
 // Which data path produced a company's frozen corpus (recorded per company for the
@@ -639,6 +662,119 @@ async function main() {
     log(`PACK-ONLY SUMMARY: ${JSON.stringify(summary)}`);
     delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
     return; // exit before any scoring — zero LLM spend
+  }
+
+  // ── GRADED-PACKS DIAGNOSTIC (RUNS re-ranking; writes NO verdicts) ─────────────
+  // Runs the FULL pack build + LLM rescore (re-ranking) pass with the profile ON for
+  // each checkpoint company (analyzeCompanyMeasures with gradedPacksOnly:true), then
+  // STOPS before any per-measure verdict scoring. Reports, per company/measure, the
+  // graded (re-ranked) pack and whether the Michelin URD reached the graded G1/A5/L3
+  // packs. Mirrors VALIDATE_ONLY / PACK_ONLY: returns BEFORE the verdict-scoring loop,
+  // so zero verdict-scoring budget is spent. Read-only w.r.t. analysis_results.
+  if (GRADED_PACKS) {
+    // A graded pack entry as returned by analyzer gradedPacksOnly mode.
+    type GradedPack = {
+      measureId: string; category?: string; fingerprint?: string;
+      textLen?: number; chunkCount?: number; includedDocUrls?: string[];
+    };
+    // Michelin URD match on an INCLUDED doc url (doc 3581746 / substring
+    // "michelin-deu-2019-en"; also any registration-document url).
+    const isUrdUrl = (u: string): boolean => {
+      const s = (u || "").toLowerCase();
+      return s.includes("michelin-deu-2019-en") || /registration[\s_-]*document/i.test(s);
+    };
+
+    // Universe: checkpoint done ∪ FORCE_IDS, minus SKIP_IDS, resolved to anchor batch.
+    const wantIds = new Set<number>([...done, ...GRADED_PACKS_FORCE_IDS].filter((id) => !GRADED_PACKS_SKIP_IDS.has(id)));
+    const targets = companyRows.filter((c) => wantIds.has(c.id));
+    const foundIds = new Set(targets.map((c) => c.id));
+    const missingWanted = [...wantIds].filter((id) => !foundIds.has(id));
+    if (missingWanted.length) log(`GRADED-PACKS WARN: wanted ids not in universe (no anchor batch) — skipping: ${missingWanted.join(",")}`);
+    log(`GRADED-PACKS: cap=${DOC_CAP_CHARS} companies=${targets.length} (skip ${[...GRADED_PACKS_SKIP_IDS].join(",")}; force ${[...GRADED_PACKS_FORCE_IDS].join(",")})`);
+
+    const MICHELIN_ID = 145;
+    const URD_MEASURES = ["G1", "A5", "L3"];
+    const perCompany: any[] = [];
+    let peakRssMb = 0;
+
+    // Run gradedPacksOnly (build + re-rank, NO verdict scoring) with profile ON so the
+    // re-ranking fix is active and gradedIncludedDocUrls is populated.
+    const buildGradedPacks = async (companyId: number, companyName: string, docs: Awaited<ReturnType<typeof loadFrozenDocs>>): Promise<Map<string, GradedPack>> => {
+      process.env.RETRIEVAL_PRIMARY_DISCLOSURE = "1"; // re-ranking requires the profile ON
+      const res = (await analyzeCompanyMeasures({
+        workspaceId: WORKSPACE_ID, companyName, companyId,
+        documentTexts: docs.texts, documentUrls: docs.urls, documentTitles: docs.titles, documentIds: docs.docIds,
+        framework: framework as any, measures: measures as any,
+        gradedPacksOnly: true, freshScoring: true, skipFetch: true,
+      } as any)) as any;
+      const m = new Map<string, GradedPack>();
+      for (const p of (res?.packs || []) as GradedPack[]) m.set(p.measureId, p);
+      return m;
+    };
+
+    for (const co of targets) {
+      try {
+        const docs = await loadFrozenDocs(co.id, co.batchId);
+        if (!docs.texts.length) { log(`GRADED-PACKS company ${co.id} ${co.name}: no frozen docs (anchor batch ${co.batchId}) — skipping`); continue; }
+        log(`GRADED-PACKS company ${co.id} ${co.name}: corpusSource=${docs.corpusSource} docs=${docs.docIds.length} (anchor batch ${co.batchId})`);
+
+        const gradedPacks = await buildGradedPacks(co.id, co.name, docs);
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+
+        const rss = process.memoryUsage().rss / (1024 * 1024);
+        if (rss > peakRssMb) peakRssMb = rss;
+
+        const perMeasure: any[] = [];
+        const michelinUrdByMeasure: Record<string, boolean> = {};
+        for (const mid of [...gradedPacks.keys()].sort()) {
+          const gp = gradedPacks.get(mid)!;
+          const included = Array.isArray(gp.includedDocUrls) ? gp.includedDocUrls : [];
+          const urdPresent = included.some(isUrdUrl);
+          if (co.id === MICHELIN_ID && URD_MEASURES.includes(mid)) {
+            michelinUrdByMeasure[mid] = urdPresent;
+          }
+          perMeasure.push({
+            measureId: mid, category: gp.category,
+            fingerprint: gp.fingerprint ?? null,
+            textLen: gp.textLen ?? 0, chunkCount: gp.chunkCount ?? 0,
+            includedDocCount: included.length,
+            urdPresent,
+            includedDocUrls: included,
+          });
+        }
+
+        perCompany.push({
+          companyId: co.id, companyName: co.name,
+          corpusSource: docs.corpusSource, corpusDocCount: docs.docIds.length, anchorBatchId: co.batchId,
+          measuresTotal: perMeasure.length,
+          ...(co.id === MICHELIN_ID ? { michelinUrdByMeasure } : {}),
+          perMeasure,
+        });
+        log(`GRADED-PACKS done ${co.id} ${co.name}: ${perMeasure.length} graded packs${co.id === MICHELIN_ID ? ` michelinUrd=${JSON.stringify(michelinUrdByMeasure)}` : ""}`);
+      } catch (e) {
+        log(`GRADED-PACKS company ${co.id} ${co.name}: FAILED — ${(e as Error)?.message ?? e} — skipping`);
+        delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+        continue;
+      }
+    }
+
+    const michelin = perCompany.find((c) => c.companyId === MICHELIN_ID);
+    const summary = {
+      mode: "graded-packs",
+      docCapChars: DOC_CAP_CHARS,
+      companies: perCompany.length,
+      skippedIds: [...GRADED_PACKS_SKIP_IDS],
+      forcedIds: [...GRADED_PACKS_FORCE_IDS],
+      runTag: LLM_USAGE_TAG,
+      michelinUrdByMeasure: michelin ? (michelin.michelinUrdByMeasure || {}) : null,
+      peakRssMb: Math.round(peakRssMb),
+    };
+
+    writeFileSync(GRADED_PACKS_OUT, JSON.stringify({ summary, companies: perCompany }, null, 2));
+    log(`GRADED-PACKS: wrote ${GRADED_PACKS_OUT}`);
+    log(`GRADED-PACKS SUMMARY: ${JSON.stringify(summary)}`);
+    delete process.env.RETRIEVAL_PRIMARY_DISCLOSURE;
+    return; // exit before any VERDICT scoring — zero verdict-scoring budget
   }
 
   // Conservative per-company cost projection: measures × providers × (inputTok+outputTok).
