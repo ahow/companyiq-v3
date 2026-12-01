@@ -54,6 +54,27 @@ test("normal domain and subdomains resolve to example.com", () => {
   assert.equal(companyRegistrableDomain("a.b.example.com"), "example.com");
 });
 
+test("multi-level ICANN public suffixes resolve to the full host (tldts 7.x PSL)", () => {
+  // bank.in, nic.in and jl.cn are themselves ICANN public suffixes in the
+  // current PSL (shipped by tldts 7.x). The registrable domain is therefore the
+  // full host, NOT the two trailing labels. tldts 6.1.86 lacked these entries
+  // and wrongly stripped e.g. sbi.bank.in -> bank.in.
+  const sbi = parseRegistrableDomain("sbi.bank.in");
+  assert.equal(sbi.valid, true);
+  assert.equal(sbi.registrable, "sbi.bank.in");
+  assert.equal(companyRegistrableDomain("sbi.bank.in"), "sbi.bank.in");
+
+  const rec = parseRegistrableDomain("recindia.nic.in");
+  assert.equal(rec.valid, true);
+  assert.equal(rec.registrable, "recindia.nic.in");
+  assert.equal(companyRegistrableDomain("recindia.nic.in"), "recindia.nic.in");
+
+  const ccht = parseRegistrableDomain("ccht.jl.cn");
+  assert.equal(ccht.valid, true);
+  assert.equal(ccht.registrable, "ccht.jl.cn");
+  assert.equal(companyRegistrableDomain("ccht.jl.cn"), "ccht.jl.cn");
+});
+
 test("scheme/path/query are stripped before parsing", () => {
   assert.equal(cleanDomainInput("https://www.example.com/path?x=1"), "example.com");
   assert.equal(companyRegistrableDomain("https://sub.example.com/ir"), "example.com");
