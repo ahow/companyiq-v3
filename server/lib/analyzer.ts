@@ -2678,8 +2678,16 @@ export async function analyzeCompanyMeasures(opts: {
   // LLM work. Spends NO LLM budget on scoring. When falsy, behaviour is byte-for-
   // byte unchanged (every new branch below is guarded by `packsOnly`).
   packsOnly?: boolean;
+  // DIAGNOSTIC (graded-packs): like packsOnly, but RUN the LLM rescore (re-ranking)
+  // pass and return the GRADED (re-ranked) packs — then STOP before any per-measure
+  // verdict scoring. Unlike packsOnly it does NOT skip rescore. Used by the
+  // RPC_GRADED_PACKS harness to observe which docs (e.g. a primary-disclosure URD)
+  // reach a graded pack once the re-ranking fix is on. Returns
+  // `{ gradedPacksOnly: true, packs: [...] }` and spends NO verdict-scoring budget.
+  // Read-only w.r.t. analysis_results. When falsy, behaviour is unchanged.
+  gradedPacksOnly?: boolean;
 }): Promise<AnalysisResult> {
-  const { workspaceId, companyName, companyId, documentIds, framework, measures, temporalContext, freshScoring, issuerProfile, reviewQueue, company, trustedSources, skipFetch, documentCompleteness, boostScoringTokens, abortCheck, packsOnly } = opts;
+  const { workspaceId, companyName, companyId, documentIds, framework, measures, temporalContext, freshScoring, issuerProfile, reviewQueue, company, trustedSources, skipFetch, documentCompleteness, boostScoringTokens, abortCheck, packsOnly, gradedPacksOnly } = opts;
   // Opt2 hygiene may reassign these three, so bind them mutably (positionally aligned).
   let { documentTexts, documentUrls, documentTitles } = opts;
 
@@ -3128,6 +3136,20 @@ export async function analyzeCompanyMeasures(opts: {
     passageDiagnostics: unknown;
   }> = [];
 
+  // DIAGNOSTIC (graded-packs): accumulates one entry per measure across ALL categories
+  // when opts.gradedPacksOnly is true, AFTER the LLM rescore (re-ranking) pass. Inert
+  // when gradedPacksOnly is falsy (never read or pushed to).
+  const gradedPacksOnlyAccum: Array<{
+    measureId: string;
+    category: string;
+    fingerprint: string | undefined;
+    textLen: number;
+    chunkCount: number | undefined;
+    includedDocUrls: string[];
+    passageDiagnostics: unknown;
+    chunkRankAudit: unknown;
+  }> = [];
+
   for (const [category, categoryMeasures] of categoryMap) {
     // Job-lifecycle F3 (abort-flush) checkpoint: an operator job-abort stops
     // scoring at the start of the next category. Everything scored so far is in
@@ -3187,7 +3209,25 @@ export async function analyzeCompanyMeasures(opts: {
         // before scoring. Still env-overridable.
         const _rescBudgetChars = parseInt(process.env.RETRIEVAL_EVIDENCE_MAX_CHARS || "45000", 10);
         const _rescBudgetChunks = parseInt(process.env.RETRIEVAL_EVIDENCE_TOP_K || "45", 10);
-        evidencePacks = await rescorePacksForCategory(evidencePacks as any, categoryMeasures, combinedText, _rescBudgetChars, _rescBudgetChunks, topicPrimaryDocUrls);
+        // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): collect the profile-built
+        // candidate chunk sets the pack builder exposed (present only when the profile
+        // is ON) so rescorePackWithLLM RE-RANKS the profile's selection instead of
+        // rebuilding a fresh BM25 pool from combinedText. Empty map when the profile
+        // is OFF → rescorePacksForCategory takes the unchanged combinedText path.
+        const profileCandidatesByMeasure = new Map<string, Chunk[]>();
+        for (const ep of evidencePacks as any[]) {
+          if (Array.isArray(ep?.profileCandidateChunks) && ep.profileCandidateChunks.length > 0) {
+            profileCandidatesByMeasure.set(ep.measureId, ep.profileCandidateChunks as Chunk[]);
+          }
+        }
+        evidencePacks = await rescorePacksForCategory(evidencePacks as any, categoryMeasures, combinedText, _rescBudgetChars, _rescBudgetChunks, topicPrimaryDocUrls, profileCandidatesByMeasure);
+      }
+      // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): the candidate chunk set is a
+      // transient retrieval detail — strip it from every pack after rescoring so it
+      // never flows into the verdict cache / DB / downstream serialization. Inert
+      // when the field was never populated (profile OFF).
+      for (const ep of evidencePacks as any[]) {
+        if (ep && ep.profileCandidateChunks !== undefined) delete ep.profileCandidateChunks;
       }
     } else {
       // No BM25: use full text for all measures
@@ -4540,6 +4580,29 @@ export async function analyzeCompanyMeasures(opts: {
       continue; // skip the scoreMeasure batch loop entirely (no LLM scoring)
     }
 
+    // DIAGNOSTIC (graded-packs): the packs for this category are now built AND
+    // re-ranked (the rescore pass above ran because gradedPacksOnly does NOT set
+    // packsOnly). Record one graded-pack entry per measure — including which doc URLs
+    // were INCLUDED post-rescore (gradedIncludedDocUrls, profile re-rank path) — and
+    // SKIP all per-measure verdict scoring. Guarded by gradedPacksOnly — inert when
+    // falsy. Read-only w.r.t. analysis_results.
+    if (gradedPacksOnly) {
+      for (const measure of categoryMeasures) {
+        const ep = evidencePacks.find((e) => e.measureId === measure.measureId) as any;
+        gradedPacksOnlyAccum.push({
+          measureId: measure.measureId,
+          category,
+          fingerprint: ep?.fingerprint,
+          textLen: (ep?.text || "").length,
+          chunkCount: ep?.chunkCount,
+          includedDocUrls: Array.isArray(ep?.gradedIncludedDocUrls) ? ep.gradedIncludedDocUrls : [],
+          passageDiagnostics: ep?.passageDiagnostics,
+          chunkRankAudit: ep?.chunkRankAudit,
+        });
+      }
+      continue; // skip the scoreMeasure batch loop entirely (no verdict scoring)
+    }
+
     // Process measures in concurrent batches
     for (let i = 0; i < categoryMeasures.length; i += MEASURE_CONCURRENCY) {
       // Job-lifecycle F3 (abort-flush) checkpoint: an operator job-abort stops
@@ -4583,6 +4646,14 @@ export async function analyzeCompanyMeasures(opts: {
   // falsy execution falls through to the normal result assembly unchanged.
   if (packsOnly) {
     return { packsOnly: true, packs: packsOnlyAccum } as any;
+  }
+
+  // DIAGNOSTIC (graded-packs): every category's packs are built AND re-ranked and
+  // recorded. Return the graded packs BEFORE any verdict scoring or LLM post-
+  // processing. Guarded by gradedPacksOnly, so when falsy execution falls through to
+  // the normal result assembly unchanged. Read-only w.r.t. analysis_results.
+  if (gradedPacksOnly) {
+    return { gradedPacksOnly: true, packs: gradedPacksOnlyAccum } as any;
   }
 
   // ─── Job-lifecycle F3 (abort-flush): minimal partial return ─────────────────
