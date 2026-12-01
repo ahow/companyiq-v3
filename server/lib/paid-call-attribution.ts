@@ -194,11 +194,29 @@ let flushing = false;
 let pool: import("pg").Pool | null = null;
 let shutdownHooked = false;
 let closed = false;
+
+// LEDGER INTEGRITY: a failed flush must never be silent. This module-level counter
+// increments on every flush failure and is exposed via getPaidCallFlushFailureCount()
+// so monitoring / tests can observe dropped cost-ledger writes instead of them
+// vanishing into a swallowed catch.
+let flushFailureCount = 0;
+/** Observable count of paid-call flush failures since process start (ledger integrity). */
+export function getPaidCallFlushFailureCount(): number {
+  return flushFailureCount;
+}
+
+// Test-only seams (ledger integrity): inject a failing pool and drive one flush so a
+// write failure can be exercised deterministically without a live DB.
+let poolOverrideForTests: import("pg").Pool | null = null;
+export function __setPaidCallPoolForTests(p: import("pg").Pool | null): void { poolOverrideForTests = p; }
+export function __flushPaidCallsForTests(): Promise<void> { return flushPaidCalls(); }
+export function __resetPaidCallFlushFailureCountForTests(): void { flushFailureCount = 0; }
 // Held so closePaidCallPool() can detach the exit listener; a late beforeExit
 // would otherwise re-open the pool via flushPaidCalls().
 let onExitHook: (() => void) | null = null;
 
 async function getPool(): Promise<import("pg").Pool> {
+  if (poolOverrideForTests) return poolOverrideForTests; // ledger-integrity test seam
   if (pool) return pool;
   const pg = (await import("pg")).default;
   pool = new pg.Pool({
@@ -326,8 +344,13 @@ async function flushPaidCalls(): Promise<void> {
       values
     );
   } catch (e: any) {
-    // Swallow; do NOT requeue (no hot-loop when the DB is unhappy).
-    console.warn(`[paid-call] flush failed (swallowed): ${e?.message || e}`);
+    // LEDGER INTEGRITY: never fail silently. Log an ERROR with detail AND increment
+    // the observable failure counter so a dropped cost-ledger write is visible to
+    // monitoring. We still do NOT requeue the batch (no hot-loop when the DB is
+    // unhappy) — the rows in `batch` are intentionally dropped, but the fact that a
+    // flush of `batch.length` rows failed is now recorded, not swallowed.
+    flushFailureCount++;
+    console.error(`[paid-call] flush FAILED (dropped ${batch.length} row(s); failureCount=${flushFailureCount}): ${e?.message || e}`);
   } finally {
     flushing = false;
   }

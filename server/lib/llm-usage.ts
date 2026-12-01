@@ -310,7 +310,25 @@ let closed = false;
 // beforeExit after close would otherwise re-open the pool via flushUsage().
 let onExitHook: (() => void) | null = null;
 
+// LEDGER INTEGRITY: a failed flush must never be silent. This module-level counter
+// increments on every flush failure and is exposed via getUsageFlushFailureCount()
+// so monitoring / tests can observe dropped usage-ledger writes instead of them
+// vanishing into a swallowed catch.
+let flushFailureCount = 0;
+/** Observable count of llm-usage flush failures since process start (ledger integrity). */
+export function getUsageFlushFailureCount(): number {
+  return flushFailureCount;
+}
+
+// Test-only seams (ledger integrity): inject a failing pool and drive one flush so a
+// write failure can be exercised deterministically without a live DB.
+let usagePoolOverrideForTests: import("pg").Pool | null = null;
+export function __setUsagePoolForTests(p: import("pg").Pool | null): void { usagePoolOverrideForTests = p; }
+export function __flushUsageForTests(): Promise<void> { return flushUsage(); }
+export function __resetUsageFlushFailureCountForTests(): void { flushFailureCount = 0; }
+
 async function getUsagePool(): Promise<import("pg").Pool> {
+  if (usagePoolOverrideForTests) return usagePoolOverrideForTests; // ledger-integrity test seam
   if (usagePool) return usagePool;
   // Lazy import so the pure functions above stay importable (e.g. in unit tests)
   // without requiring DATABASE_URL / a live pool.
@@ -455,9 +473,14 @@ async function flushUsage(): Promise<void> {
       values
     );
   } catch (e: any) {
-    // Swallow; do NOT requeue (avoids unbounded growth / hot-looping when the DB
-    // is unhappy). Usage logging can never break or slow scoring.
-    console.warn(`[llm-usage] flush failed (swallowed): ${e?.message || e}`);
+    // LEDGER INTEGRITY: never fail silently. Log an ERROR with detail AND increment
+    // the observable failure counter so a dropped usage-ledger write is visible to
+    // monitoring. We still do NOT requeue the batch (avoids unbounded growth / hot-
+    // looping when the DB is unhappy) — the rows in `batch` are intentionally dropped,
+    // but the fact that a flush of `batch.length` rows failed is now recorded, not
+    // swallowed. Usage logging still never breaks or slows scoring.
+    flushFailureCount++;
+    console.error(`[llm-usage] flush FAILED (dropped ${batch.length} row(s); failureCount=${flushFailureCount}): ${e?.message || e}`);
   } finally {
     flushing = false;
   }
