@@ -58,6 +58,7 @@ import { runBoundedPool } from "./bounded-pool.js";
 import { computeMissingRequiredDocTypes, planCompletenessResearch, buildDocTypeResearchQuery } from "./completeness-research.js";
 import { extractGuidanceObject } from "./framework-guidance-audit.js"; // B4: parse structured guidance for qualifyingInstance aggregation
 import { buildDecisionTrace, computeFrameworkContentHash } from "./framework-v2/reliability/decision-trace.js"; // WS-B: per-decision traceability
+import { parseRegistrableDomain } from "./domain.js"; // PSL-aware registrable-domain extraction for own-site anchoring
 import { runTemporalValidation, type TemporalContext } from "./temporal-validation.js";
 import { shouldVerifyDocument, verifyDocumentCompany } from "./company-verification.js";
 import { classifyProvenance, classifyEntityAttribution, isEntityAttributionExclusionEnabled, provenanceToSourceType, isProvenanceRobustnessEnabled, type IrTenantBinding } from "./provenance.js";
@@ -797,7 +798,18 @@ async function runFetchPhase(opts: {
   // third-party PDFs that merely mention the company (e.g. Proteus training
   // material) as third_party. The pre-U17 hostname-only rule mis-tagged the
   // former as third_party (under-scoring) and accepted the latter (crowd-out).
-  const companyDomainLower = (company.domain || "").replace(/^www\./, "").toLowerCase();
+  // PSL-aware: resolve the stored domain to its registrable domain (eTLD+1). A
+  // bare public suffix ("com.qa"), malformed, or empty value yields "" and is
+  // flagged — so own-site anchoring falls back to the un-anchored path instead
+  // of silently matching an entire TLD.
+  const parsedCompanyDomain = parseRegistrableDomain(company.domain);
+  const companyDomainLower = parsedCompanyDomain.registrable ?? "";
+  if (company.domain && !parsedCompanyDomain.valid) {
+    console.warn(
+      `[domain] company ${(company as any).id ?? "?"} has an invalid stored domain ${JSON.stringify(company.domain)} ` +
+        `(${parsedCompanyDomain.reason}); own-site anchoring disabled for this run.`,
+    );
+  }
   const relatedDomainsLower = ((company as any).relatedDomains || (company as any).related_domains || [])
     .map((d: string) => (d || "").replace(/^www\./, "").toLowerCase())
     .filter(Boolean);
@@ -1310,7 +1322,7 @@ async function runFetchPhase(opts: {
 
   // Step 4: Fetch ALL accepted documents — loop until EVERY doc is resolved (ok or dead)
   // Analysis will NOT start until zero documents remain in "pending" status.
-  const companyDomain = company.domain?.replace(/^www\./, "").toLowerCase() || "";
+  const companyDomain = parseRegistrableDomain(company.domain).registrable ?? "";
 
   // Fix 4 (Fetch Stability) + Fix 3 (Content-Drift Closure):
   // Before re-fetching, check if any pending docs already have content in the
@@ -3223,7 +3235,7 @@ async function runAnalyzePhase(opts: {
   // set to "false" to disable the exclusion and fall back to the old
   // pre-U17 behaviour of loading every accepted document.
   const provenanceFilterEnabled = process.env.U17_PROVENANCE_FILTER !== "false";
-  const companyDomainForCorpus = (company?.domain || "").replace(/^www\./, "").toLowerCase();
+  const companyDomainForCorpus = parseRegistrableDomain(company?.domain).registrable ?? "";
   const relatedDomainsForCorpus = ((company as any)?.relatedDomains || (company as any)?.related_domains || [])
     .map((d: string) => (d || "").replace(/^www\./, "").toLowerCase())
     .filter(Boolean);

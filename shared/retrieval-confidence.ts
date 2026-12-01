@@ -86,6 +86,16 @@ export interface ConfidenceResearchStatusInput {
 export interface RetrievalConfidenceInput {
   /** company.domain (raw — this helper lowercases + strips leading www.). */
   companyDomain?: string | null;
+  /**
+   * The PSL-resolved registrable domain (eTLD+1) for own-domain matching, e.g.
+   * "example.com" or "foo.com.qa". This module stays dependency-free (shared /
+   * browser-safe), so the server computes this with the Node-only PSL helper
+   * (server/lib/domain.ts) and INJECTS it here. When present it is used as the
+   * own-site anchor in preference to `companyDomain`; pass "" to signal the
+   * stored domain is invalid (bare public suffix / malformed) so own-domain
+   * classification is skipped rather than anchoring to a whole TLD.
+   */
+  companyRegistrableDomain?: string | null;
   /** The corpus / source documents for the company (url + optional length). Primary
    *  source when present (e.g. the gate-accepted docs with char lengths). */
   documents?: ConfidenceDocInput[] | null;
@@ -249,8 +259,14 @@ export function computeRetrievalConfidenceFlags(
     largestOwnDocumentUrl: null,
   };
 
-  const companyDomainLower = normalizeCompanyDomain(input.companyDomain);
-  if (!companyDomainLower) return empty; // cannot classify "own" without a domain
+  // Prefer the injected PSL registrable domain when the caller provides it (incl.
+  // "" to mean the stored domain is invalid); otherwise fall back to normalising
+  // the raw company domain. normalizeCompanyDomain keeps this module dep-free.
+  const companyDomainLower =
+    input.companyRegistrableDomain !== undefined
+      ? normalizeCompanyDomain(input.companyRegistrableDomain)
+      : normalizeCompanyDomain(input.companyDomain);
+  if (!companyDomainLower) return empty; // cannot classify "own" without a valid domain
 
   const { fedChunksByUrl, hasDiagData } = parseFedChunkCounts(input.measureScores);
 
