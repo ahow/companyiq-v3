@@ -4,7 +4,7 @@ import { completeWithFallback, completeScoring, getProvider, getIndependentTieBr
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
-import { buildEvidencePacksForCategory, buildEvidencePackForMeasure, computePreferredAnnualUrl, chunkDocuments, tokenize, buildBM25Index, bm25Score, deriveTopicTerms, computeCorpusTopicStats, applyChunkSanityGate, setShortTokenAllowlist, type EvidencePack, type Chunk, type ChunkSanityResult } from "./passage-retrieval.js";
+import { buildEvidencePacksForCategory, buildNonBm25EvidencePacks, buildEvidencePackForMeasure, computePreferredAnnualUrl, chunkDocuments, tokenize, buildBM25Index, bm25Score, deriveTopicTerms, computeCorpusTopicStats, applyChunkSanityGate, setShortTokenAllowlist, type EvidencePack, type Chunk, type ChunkSanityResult } from "./passage-retrieval.js";
 import type { IssuerProfile } from "./issuer-profile.js";
 // A6 / WP07 (framework-contract governance). Wired at the end of
 // analyzeCompanyMeasures: attaches a verdict-invariant governance pass to the
@@ -3230,14 +3230,17 @@ export async function analyzeCompanyMeasures(opts: {
         if (ep && ep.profileCandidateChunks !== undefined) delete ep.profileCandidateChunks;
       }
     } else {
-      // No BM25: use full text for all measures
-      const fullSlice = combinedText.slice(0, 10000);
-      const sliceHits = computeCorpusTopicStats(fullSlice, topicTerms).topicHits;
-      evidencePacks = categoryMeasures.map((m) => ({
-        measureId: m.measureId,
-        text: fullSlice,
-        topicHits: sliceHits,
-      }));
+      // No BM25: use full text for all measures. R4 FIX — this backfill path builds
+      // packs OUTSIDE buildEvidencePacksForCategory, so it never emitted the
+      // empty-corpus sentinel. buildNonBm25EvidencePacks now attaches the same
+      // passageDiagnostics.emptyCorpus marker when the corpus is effectively empty
+      // (so the L3245 accumulator tallies it), behind the SAME LOUD_EMPTY_CORPUS gate.
+      evidencePacks = buildNonBm25EvidencePacks(
+        categoryMeasures,
+        combinedText,
+        topicTerms,
+        loudEmptyCorpusEnabled,
+      );
     }
 
     // R4: tally empty-corpus sentinel packs for this category into the
