@@ -27,3 +27,22 @@ redis.on("connect", () => {
 
 // Alias for BullMQ usage
 export const getRedisConnection = createRedisConnection;
+
+/**
+ * Close the shared redis singleton (graceful shutdown / integration-test teardown).
+ * The singleton connects on import and is never otherwise closed, so its socket and
+ * ioredis's internal reconnect timer keep the event loop alive. quit() flushes and
+ * closes cleanly; if a quit can't complete (e.g. mid-reconnect) we fall back to a
+ * hard disconnect and bound the wait so teardown can't hang. Safe to call repeatedly.
+ */
+export async function closeRedis(): Promise<void> {
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    await Promise.race([
+      redis.quit(),
+      new Promise((resolve) => { timer = setTimeout(resolve, 2000); timer.unref?.(); }),
+    ]);
+  } catch { /* already closing */ }
+  finally { if (timer) clearTimeout(timer); }
+  try { redis.disconnect(); } catch { /* already disconnected */ }
+}

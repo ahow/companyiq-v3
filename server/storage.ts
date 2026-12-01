@@ -8,6 +8,7 @@ import { buildRunKey, computeProgressSnapshot, deploymentFingerprintFromEnvironm
 import { promoteHardeningFields } from "./lib/framework-v2/promote-hardening-fields.js";
 import { registrableDomainOf, classifySuggestedBucket, type SuggestedBucket } from "./lib/provenance.js";
 import { diagTags, getDiagContext } from "./lib/diag-context.js";
+import { restoreCompanyToLastCompleted, INTERMEDIATE_STATUSES } from "./lib/restore-completed.js";
 import { frozenCorpusContentHashReuse, frameworkScopeConfigEnrichEnabled, frozenCorpusFrameworkScopedEnabled } from "./lib/scoring-fix-flags.js";
 import { enrichFrameworkScopeConfig } from "./lib/framework-scope-config.js";
 import { type AttemptOwnership, type FenceDb, runFencedWrite, fenceLogScore, fenceLogTerminal, dispatchRevokedReason, lockJobAndBatch, claimPredicate, successCompletionPredicate, failureRecordPredicate, ownershipFromContext } from "./lib/lifecycle-fence.js";
@@ -2352,9 +2353,52 @@ export async function setBatchRunStatus(batchId: number, status: string, reason?
   return true;
 }
 
-/** Mark a batch's snapshot as successfully saved. */
-export async function markBatchSnapshotSaved(batchId: number) {
-  await db.execute(sql`UPDATE batch_runs SET snapshot_saved = TRUE WHERE id = ${batchId}`);
+/**
+ * Record that a batch's finalise has run.
+ *
+ * Semantics (deliberately NOT strict — see PR superseding #72):
+ *   - `snapshot_saved = TRUE` means "finalise ran for this batch". It is flipped
+ *     UNCONDITIONALLY, regardless of how many result rows were written. This is
+ *     what lets an empty / zero-scored terminal batch settle: it stops
+ *     getCompletedBatchesMissingSnapshot retrying it forever (and crowding out
+ *     its LIMIT 20), and lets the recoverable / clearable banners clear.
+ *   - `snapshot_rows` records how many analysis_results rows actually exist for
+ *     the batch. 0 is a LEGITIMATE "finalise ran, nothing to save" outcome, not
+ *     a failure. This is the signal that replaces the rejected strict-flag
+ *     approach: the "did any row get written?" question is answered here, without
+ *     corrupting snapshot_saved's meaning.
+ *
+ * Both are set in a single UPDATE; the written row count is read back via
+ * RETURNING so callers/tests can see it. A 0 row count is logged informationally.
+ *
+ * `deps.execute` is a test seam (defaults to the real db.execute). Returns
+ * `{ flipped, rows }` — `flipped` is whether the batch row was updated at all
+ * (false only if the id does not exist); `rows` is the recorded snapshot_rows.
+ * The richer return is backward-compatible: existing callers ignore it.
+ */
+export async function markBatchSnapshotSaved(
+  batchId: number,
+  deps: { execute?: (query: any) => Promise<any> } = {},
+): Promise<{ flipped: boolean; rows: number }> {
+  const execute = deps.execute ?? ((query: any) => db.execute(query));
+  const res = await execute(sql`
+    UPDATE batch_runs
+    SET snapshot_saved = TRUE,
+        snapshot_rows = (SELECT COUNT(*)::int FROM analysis_results WHERE batch_id = ${batchId})
+    WHERE id = ${batchId}
+    RETURNING snapshot_rows
+  `);
+  const rowsArr = (res as any)?.rows ?? [];
+  const flipped = (((res as any)?.rowCount ?? rowsArr.length) ?? 0) > 0;
+  const rows = Number(rowsArr[0]?.snapshot_rows ?? 0);
+  if (flipped && rows === 0) {
+    console.warn(
+      "[Storage] markBatchSnapshotSaved: batch " + batchId +
+      " finalised with 0 analysis_results rows — snapshot_saved=TRUE, snapshot_rows=0 " +
+      "(legitimate 'finalise ran, nothing to save' state, NOT a failure)",
+    );
+  }
+  return { flipped, rows };
 }
 
 /** Mark a batch as needing a snapshot save (failed on first attempt). */
@@ -2746,7 +2790,7 @@ export async function failJob(jobId: number, error: string, ownership?: AttemptO
       last_progress_at = ${now},
       progress_detail = ${detail}::jsonb
     WHERE id = ${jobId}
-    RETURNING batch_id, status, company_id
+    RETURNING batch_id, status, company_id, framework_id
   `);
   let row: any = null;
   let batchTerminal = false;
@@ -2783,12 +2827,32 @@ export async function failJob(jobId: number, error: string, ownership?: AttemptO
   const companyId = row?.company_id;
   if (finalFailed && companyId != null) {
     try {
-      await db.execute(sql`
-        UPDATE companies
-        SET analysis_status = 'failed'
-        WHERE id = ${Number(companyId)}
-          AND analysis_status IN ('fetching','fetched','analyzing','queued','processing')
-      `);
+      if (batchTerminal) {
+        // The job is only "failed" because its BATCH is terminal (cancelled /
+        // superseded) — NOT a genuine per-company analysis failure. Never let a
+        // cancel degrade a company that already has a COMPLETED result from an
+        // earlier run (MICHELIN company 145 regression): restore its last good
+        // completed state (status + score + measures) when one exists. A company
+        // with no prior completed run still rolls out of its transient status to
+        // 'failed', exactly as before. Only touches transient statuses, so an
+        // already-settled company (e.g. 'idle'/'completed') is never overwritten.
+        // Scope to the cancelled job's framework so a completed run under a
+        // DIFFERENT framework can never leak its score onto this company.
+        await restoreCompanyToLastCompleted(Number(companyId), {
+          onlyIfStatusIn: INTERMEDIATE_STATUSES,
+          fallbackStatus: "failed",
+          frameworkId: row?.framework_id != null ? Number(row.framework_id) : undefined,
+        });
+      } else {
+        // Genuine final failure (retries exhausted on a still-running batch): roll
+        // the company out of its frozen transient status to 'failed' as before.
+        await db.execute(sql`
+          UPDATE companies
+          SET analysis_status = 'failed'
+          WHERE id = ${Number(companyId)}
+            AND analysis_status IN ('fetching','fetched','analyzing','queued','processing')
+        `);
+      }
     } catch (e) {
       console.warn(`[DIAG][failJob] best-effort company transient-status reset failed company=${companyId} job=${jobId}: ${String((e as any)?.message ?? e)}`);
     }

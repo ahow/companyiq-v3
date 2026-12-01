@@ -136,10 +136,6 @@ export function rc2CoverageSuspectMinSourcedRatio(): number {
 export function rc7CorpusReuseAcrossRunsEnabled(): boolean {
   return envOnDefaultTrue("CORPUS_REUSE_ACROSS_RUNS");
 }
-/** Default OFF: run the assessment 3× and score Yes only at ≥2/3 agreement. */
-export function rc7CrossRunMajorityEnabled(): boolean {
-  return envOnDefaultFalse("SCORING_CROSS_RUN_MAJORITY");
-}
 
 /**
  * RC7 Layer 1 — decide whether a re-run should REUSE the frozen corpus (skip
@@ -803,6 +799,18 @@ export function unionOwnDomains(
  *  records. When OFF, the CSV is byte-for-byte unchanged. */
 export function csvRunManifestExportEnabled(): boolean {
   return envOnDefaultFalse("CSV_RUN_MANIFEST_EXPORT");
+}
+
+// ── F4b — CONFIDENCE_FLAGS_EXPORT ────────────────────────────────────────────
+/** Default OFF. When ON, the CSV export appends two read-only retrieval
+ *  "confidence flag" columns at the END of each row ("No Own Document
+ *  (Confidence)" and "Largest Own Doc Unused (Confidence)"), computed purely from
+ *  the already-stored per-company diag://retrieval-v1 sidecars + corpus docs via
+ *  shared/retrieval-confidence.ts. Verdict-neutral; when OFF the CSV is
+ *  byte-for-byte unchanged. (The per-company UI surfaces the same flags
+ *  unconditionally — they are additive display with no byte-stability concern.) */
+export function confidenceFlagsExportEnabled(): boolean {
+  return envOnDefaultFalse("CONFIDENCE_FLAGS_EXPORT");
 }
 
 // ── F5 — PINNED_DOCUMENTS_ENABLED ────────────────────────────────────────────
@@ -1794,7 +1802,6 @@ const BOOLEAN_FLAG_DEFAULTS: Record<string, boolean> = {
   DISCOVERY_DEEP_SECOND_PASS: false,
   COMPLETENESS_MANDATORY_RESEARCH: false,
   ADMISSION_GATE_PROTOTYPE: false,
-  SCORING_CROSS_RUN_MAJORITY: false,
   EVIDENCE_REPAIR_REGRADE: false,
   SCORING_BASE_RATE_PRIOR_ALLOW: false,
   ATTRIBUTION_TRUSTED_SOURCE_RESOLVE: false,
@@ -2645,4 +2652,89 @@ export function calibrateKFromFlipRate(
 /** Master gate for the WS5 framework onboarding readiness gate. Default OFF. */
 export function frameworkOnboardingGateEnabled(): boolean {
   return envOnDefaultFalse("FRAMEWORK_ONBOARDING_GATE");
+}
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RETRIEVAL_PRIMARY_DISCLOSURE — primary-disclosure retrieval profile group (OFF)
+//
+// One profile group that makes a company's PRIMARY DISCLOSURE (annual report /
+// URD / registration document / 10-K/20-F/40-F / sustainability-TCFD-ESRS-CSRD /
+// regulatory filing) reachable and preferred by retrieval, fixing the decisive
+// first-pages-truncation mechanism documented in
+// /home/ubuntu/ciq_rerun/retrieval_fix_scope.md (Hyp 2). Composed of five
+// independently-switchable sub-flags, EACH default OFF, each of which is ALSO
+// turned on by the group master so the whole fix can be A/B'd as a unit:
+//
+//   Option 1  — rpdRemoveTruncationEnabled()  : NO_TRUNCATE for the primary tier
+//   B1        — rpdJunkFilterEnabled()         : drop nav/search/sitemap/ToU/...
+//   B2(b)     — rpdForceIncludeEnabled()       : per-measure primary-doc reserve
+//   B5        — rpdRecencyPreferEnabled()      : prefer latest in-corpus edition
+//   ceiling   — rpdPassageCharCeilingEnabled() : per-company total-char guard rail
+//
+// CENTRAL GUARANTEE: with the group OFF and every sub-flag OFF, retrieval/scoring
+// output is byte-identical to today and NO verdict changes (proven by C4).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Master switch for the whole RETRIEVAL_PRIMARY_DISCLOSURE profile group. OFF. */
+export function retrievalPrimaryDisclosureEnabled(): boolean {
+  return envOnDefaultFalse("RETRIEVAL_PRIMARY_DISCLOSURE");
+}
+
+/** Option 1 — remove pre-chunking truncation for the primary-disclosure tier
+ *  (regulatory / proxy / topic-primary classes get NO_TRUNCATE; `other` keeps its
+ *  cap). ON when the group master OR this sub-flag is set. Default OFF. */
+export function rpdRemoveTruncationEnabled(): boolean {
+  return retrievalPrimaryDisclosureEnabled() || envOnDefaultFalse("RETRIEVAL_PRIMARY_DISCLOSURE_NO_TRUNCATE");
+}
+
+/** B1 — deterministic junk filter (nav/index, site-search, sitemap, ToU/cookie/
+ *  legal, topic-probe, link-farm) before the BM25 pool is built, and defensively
+ *  in applyChunkSanityGate. ON when the group master OR this sub-flag is set. OFF. */
+export function rpdJunkFilterEnabled(): boolean {
+  return retrievalPrimaryDisclosureEnabled() || envOnDefaultFalse("RETRIEVAL_PRIMARY_DISCLOSURE_JUNK_FILTER");
+}
+
+/** B2(b) — per-measure force-include reserve for primary-disclosure-tier docs,
+ *  analogous to the SEC Item-1A reserve but keyed on the disclosure tier. ON when
+ *  the group master OR this sub-flag is set. Default OFF. */
+export function rpdForceIncludeEnabled(): boolean {
+  return retrievalPrimaryDisclosureEnabled() || envOnDefaultFalse("RETRIEVAL_PRIMARY_DISCLOSURE_FORCE_INCLUDE");
+}
+
+/** Number of reserved per-measure slots for primary-disclosure docs (B2(b)).
+ *  Re-allocates slots INSIDE the existing EVIDENCE_TOP_K / EVIDENCE_MAX_CHARS pack
+ *  budget (token-flat). Default 4, matching the I60 topic-primary reserve. */
+export function rpdForceIncludePerMeasureCap(): number {
+  return Math.max(0, envInt("RETRIEVAL_PRIMARY_DISCLOSURE_RESERVE_CAP", 4));
+}
+
+/** Per-primary-doc cap for the B2(b) reserve (how many chunks each primary doc may
+ *  contribute to the reserve). Default 2, matching the I60 reserve. */
+export function rpdForceIncludeChunksPerDoc(): number {
+  return Math.max(1, envInt("RETRIEVAL_PRIMARY_DISCLOSURE_RESERVE_PER_DOC", 2));
+}
+
+/** B5 — in-corpus recency preference: when ≥2 editions of the same disclosure are
+ *  in corpus, prefer the latest edition in the B2(b) reserve (never demote the only
+ *  copy; discovery of the current edition is out of scope). ON when the group
+ *  master OR this sub-flag is set. Default OFF. */
+export function rpdRecencyPreferEnabled(): boolean {
+  return retrievalPrimaryDisclosureEnabled() || envOnDefaultFalse("RETRIEVAL_PRIMARY_DISCLOSURE_RECENCY");
+}
+
+/** Per-company total-passage-character ceiling guard rail. When ON and the
+ *  assembled corpus exceeds the ceiling, the LOWEST-tier docs are spilled first
+ *  (a primary disclosure is NEVER spilled) and a structured warning is logged on
+ *  every hit. ON when the group master OR this sub-flag is set. Default OFF. */
+export function rpdPassageCharCeilingEnabled(): boolean {
+  return retrievalPrimaryDisclosureEnabled() || envOnDefaultFalse("RETRIEVAL_PRIMARY_DISCLOSURE_CHAR_CEILING");
+}
+
+/** The per-company total-passage-character ceiling (in characters). A deliberate
+ *  guard rail well above the normal assembled-corpus size, so it only fires on
+ *  pathological corpora once truncation is removed. Env-overridable. Default 8M. */
+export function rpdPerCompanyPassageCharCeiling(): number {
+  return Math.max(0, envInt("RETRIEVAL_PRIMARY_DISCLOSURE_CHAR_CEILING_CHARS", 8_000_000));
 }

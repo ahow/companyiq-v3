@@ -17,6 +17,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isIsolatedChild, sendToParent } from "./isolation-ipc.js";
+import { drainBufferWithDeadline, endPoolWithCap } from "./sink-drain.js";
 
 // ─── Attribution context (propagated via AsyncLocalStorage) ──────────────────
 
@@ -304,8 +305,30 @@ let flushTimer: NodeJS.Timeout | null = null;
 let flushing = false;
 let usagePool: import("pg").Pool | null = null;
 let shutdownHooked = false;
+let closed = false;
+// Hold the exact listener reference so closeUsagePool() can detach it. A fired
+// beforeExit after close would otherwise re-open the pool via flushUsage().
+let onExitHook: (() => void) | null = null;
+
+// LEDGER INTEGRITY: a failed flush must never be silent. This module-level counter
+// increments on every flush failure and is exposed via getUsageFlushFailureCount()
+// so monitoring / tests can observe dropped usage-ledger writes instead of them
+// vanishing into a swallowed catch.
+let flushFailureCount = 0;
+/** Observable count of llm-usage flush failures since process start (ledger integrity). */
+export function getUsageFlushFailureCount(): number {
+  return flushFailureCount;
+}
+
+// Test-only seams (ledger integrity): inject a failing pool and drive one flush so a
+// write failure can be exercised deterministically without a live DB.
+let usagePoolOverrideForTests: import("pg").Pool | null = null;
+export function __setUsagePoolForTests(p: import("pg").Pool | null): void { usagePoolOverrideForTests = p; }
+export function __flushUsageForTests(): Promise<void> { return flushUsage(); }
+export function __resetUsageFlushFailureCountForTests(): void { flushFailureCount = 0; }
 
 async function getUsagePool(): Promise<import("pg").Pool> {
+  if (usagePoolOverrideForTests) return usagePoolOverrideForTests; // ledger-integrity test seam
   if (usagePool) return usagePool;
   // Lazy import so the pure functions above stay importable (e.g. in unit tests)
   // without requiring DATABASE_URL / a live pool.
@@ -322,7 +345,50 @@ async function getUsagePool(): Promise<import("pg").Pool> {
   return usagePool;
 }
 
+/**
+ * Close the dedicated usage pool and stop its flush timer (graceful shutdown /
+ * integration-test teardown). The flush timer is unref()'d so it never blocks exit
+ * on its own, but the pool's idle sockets do — this ends them. Safe to call when no
+ * pool was ever opened (lazy), and safe to call repeatedly.
+ */
+export async function closeUsagePool(): Promise<void> {
+  // Stop the periodic flusher and detach the exit listeners FIRST, so nothing
+  // re-arms the timer or races the final drain below. (A re-opened pool was the
+  // source of the lingering idle sockets that kept `node --test` alive ~30s.)
+  if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+  if (onExitHook) {
+    process.removeListener("SIGTERM", onExitHook);
+    process.removeListener("SIGINT", onExitHook);
+    process.removeListener("beforeExit", onExitHook);
+    onExitHook = null;
+  }
+  shutdownHooked = false;
+  // FINAL DRAIN: persist every buffered row BEFORE the pool is ended, so no
+  // cost-ledger row is ever dropped on shutdown. flushUsage() no-ops while
+  // `closed` is true, so the drain must run with `closed` STILL false; it is set
+  // true only afterwards to block any re-open. The drain is WALL-CLOCK bounded
+  // (≈5s): if the DB is unreachable it stops at the deadline, logs the count of
+  // rows it could not persist, and proceeds so shutdown stays bounded.
+  try {
+    await drainBufferWithDeadline({
+      label: "llm-usage",
+      bufferLength: () => usageBuffer.length,
+      flushing: () => flushing,
+      flushOnce: flushUsage,
+    });
+  } catch { /* best-effort: teardown must never throw */ }
+  // Now block any future re-open and release the pool.
+  closed = true;
+  const p = usagePool;
+  usagePool = null;
+  if (!p) return;
+  try { const diag = await import("./pg-diag.js"); diag.unregisterPoolForDiagnostics("usage"); } catch { /* diagnostics optional */ }
+  // Cap end() too, so an in-flight connect to a down DB cannot re-hang close.
+  try { await endPoolWithCap(() => p.end()); } catch { /* already ended */ }
+}
+
 function ensureFlusher(): void {
+  if (closed) return; // after teardown, never re-arm the timer or re-hook exit
   if (!flushTimer) {
     flushTimer = setInterval(() => { void flushUsage(); }, FLUSH_INTERVAL_MS);
     // Telemetry must never keep the process alive on its own.
@@ -330,10 +396,10 @@ function ensureFlusher(): void {
   }
   if (!shutdownHooked) {
     shutdownHooked = true;
-    const onExit = () => { void flushUsage(); };
-    process.once("SIGTERM", onExit);
-    process.once("SIGINT", onExit);
-    process.once("beforeExit", onExit);
+    onExitHook = () => { void flushUsage(); };
+    process.once("SIGTERM", onExitHook);
+    process.once("SIGINT", onExitHook);
+    process.once("beforeExit", onExitHook);
   }
 }
 
@@ -368,33 +434,53 @@ export function __usageBufferLengthForTests(): number {
 }
 
 async function flushUsage(): Promise<void> {
+  if (closed) return; // never re-open the pool once teardown has started
   if (flushing || usageBuffer.length === 0) return;
   flushing = true;
   const batch = usageBuffer.splice(0, FLUSH_MAX_ROWS); // bound one INSERT's size
   try {
+    // Optional experiment tag (byte-stable when unset): when LLM_USAGE_TAG is set,
+    // every row this process writes carries it in run_tag so experiment spend is
+    // distinguishable from production. Unset → the INSERT is byte-identical to
+    // before (no run_tag column, same placeholder stride).
+    const runTag = (process.env.LLM_USAGE_TAG || "").trim() || null;
+    const cols = USAGE_COLS + (runTag ? 1 : 0);
     const values: any[] = [];
     const tuples: string[] = [];
     batch.forEach((r, i) => {
-      const base = i * USAGE_COLS;
-      tuples.push(`(${Array.from({ length: USAGE_COLS }, (_, k) => `$${base + k + 1}`).join(",")})`);
+      const base = i * cols;
+      const ph = Array.from({ length: USAGE_COLS }, (_, k) => `$${base + k + 1}`);
+      if (runTag) ph.push(`$${base + USAGE_COLS + 1}`);
+      tuples.push(`(${ph.join(",")})`);
       values.push(...r);
+      if (runTag) values.push(runTag);
     });
     const p = await getUsagePool();
     const diag = await import("./pg-diag.js");
     const runQuery = (...args: any[]): Promise<any> =>
       diag.isPoolInstrumented("usage") ? diag.instrumentedQuery("usage", args) : (p.query as any)(...args);
+    const colList = runTag
+      ? `(workspace_id, batch_id, company_id, framework_id, model, provider, call_type,
+          prompt_tokens, completion_tokens, total_tokens,
+          input_cost_usd, output_cost_usd, total_cost_usd, run_tag)`
+      : `(workspace_id, batch_id, company_id, framework_id, model, provider, call_type,
+          prompt_tokens, completion_tokens, total_tokens,
+          input_cost_usd, output_cost_usd, total_cost_usd)`;
     await runQuery(
       `INSERT INTO llm_usage_events
-         (workspace_id, batch_id, company_id, framework_id, model, provider, call_type,
-          prompt_tokens, completion_tokens, total_tokens,
-          input_cost_usd, output_cost_usd, total_cost_usd)
+         ${colList}
        VALUES ${tuples.join(",")}`,
       values
     );
   } catch (e: any) {
-    // Swallow; do NOT requeue (avoids unbounded growth / hot-looping when the DB
-    // is unhappy). Usage logging can never break or slow scoring.
-    console.warn(`[llm-usage] flush failed (swallowed): ${e?.message || e}`);
+    // LEDGER INTEGRITY: never fail silently. Log an ERROR with detail AND increment
+    // the observable failure counter so a dropped usage-ledger write is visible to
+    // monitoring. We still do NOT requeue the batch (avoids unbounded growth / hot-
+    // looping when the DB is unhappy) — the rows in `batch` are intentionally dropped,
+    // but the fact that a flush of `batch.length` rows failed is now recorded, not
+    // swallowed. Usage logging still never breaks or slows scoring.
+    flushFailureCount++;
+    console.error(`[llm-usage] flush FAILED (dropped ${batch.length} row(s); failureCount=${flushFailureCount}): ${e?.message || e}`);
   } finally {
     flushing = false;
   }

@@ -588,6 +588,9 @@ export default function DashboardPage({ onViewCompany }: DashboardPageProps) {
   const getStatusIcon = (status: string) => {
     switch (status) {
       case "completed": return <CheckCircle2 className="w-4 h-4 text-green-500" />;
+      // Partial (soft-deadline / operator abort-flush: some measures scored, rest not):
+      // distinct amber marker so it is never read as a full 'completed' analysis.
+      case "partial": return <AlertCircle className="w-4 h-4 text-amber-500" />;
       case "failed": return <XCircle className="w-4 h-4 text-red-500" />;
       case "searching":
       case "fetching":

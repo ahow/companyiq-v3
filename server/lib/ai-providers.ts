@@ -238,6 +238,99 @@ function recordLlmPaidCall(f: {
   });
 }
 
+// ─── Mock-provider mode (CI / offline — P0.1) ────────────────────────────────
+// When enabled, EVERY provider in the registry is replaced by a MockProvider that
+// returns a deterministic canned response and NEVER touches the network, so no
+// test (unit or integration) can make a paid LLM/search call. Env-selected and
+// OFF by default — production and local dev are entirely unaffected.
+export function providerMockModeEnabled(): boolean {
+  const v = (name: string) => (process.env[name] || "").trim().toLowerCase();
+  return (
+    v("AI_PROVIDER_MODE") === "mock" ||
+    v("LLM_MOCK") === "1" || v("LLM_MOCK") === "true" ||
+    v("MOCK_PROVIDERS") === "1" || v("MOCK_PROVIDERS") === "true"
+  );
+}
+
+// ─── Experiment: disable provider fallback ───────────────────────────────────
+// When EXPERIMENT_NO_FALLBACK is set, completeScoring retries ONLY the designated
+// primary provider (bounded by SCORING_PROVIDER_RETRIES) and then throws a typed
+// ProviderScoringError instead of silently falling back to another provider. This
+// keeps paired-comparison arms comparable (an "off" vs "on" pair must be graded by
+// the SAME provider/model). OFF by default — production and normal runs are entirely
+// unaffected and keep the existing fallback behaviour.
+export function experimentNoFallbackEnabled(): boolean {
+  const v = (process.env.EXPERIMENT_NO_FALLBACK || "").trim().toLowerCase();
+  return v === "1" || v === "true";
+}
+
+// ─── ItemB part 1: refuse mock mode in a production / Railway runtime ─────────
+// Mock mode NEVER makes real scoring calls; if it ever activated in production it
+// would persist non-scores over real data. We refuse to start in that case.
+//
+// Detection is deliberately CONSERVATIVE: the presence of ANY Railway runtime
+// marker (project/service/environment ids, deploy id, replica id, the private
+// domain, …) — regardless of which environment it names — is treated as a
+// production-grade runtime where mock mode must never run. NODE_ENV=production is
+// also treated as production. Kept as a small, exported, side-effect-free helper
+// so it is unit-testable.
+export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const present = (name: string) => typeof env[name] === "string" && env[name]!.trim() !== "";
+  // Any Railway runtime marker ⇒ a real Railway runtime (prod OR preview): block.
+  const RAILWAY_MARKERS = [
+    "RAILWAY_ENVIRONMENT",
+    "RAILWAY_ENVIRONMENT_NAME",
+    "RAILWAY_ENVIRONMENT_ID",
+    "RAILWAY_PROJECT_ID",
+    "RAILWAY_PROJECT_NAME",
+    "RAILWAY_SERVICE_ID",
+    "RAILWAY_SERVICE_NAME",
+    "RAILWAY_DEPLOYMENT_ID",
+    "RAILWAY_REPLICA_ID",
+    "RAILWAY_PRIVATE_DOMAIN",
+    "RAILWAY_PUBLIC_DOMAIN",
+    "RAILWAY_STATIC_URL",
+  ];
+  if (RAILWAY_MARKERS.some(present)) return true;
+  if ((env.NODE_ENV || "").trim().toLowerCase() === "production") return true;
+  return false;
+}
+
+// Throws a hard startup error when mock mode is enabled inside a production/Railway
+// runtime. Called at provider init (startup). Exported for unit testing.
+export function assertMockModeSafe(env: NodeJS.ProcessEnv = process.env): void {
+  const mockEnabled =
+    ((env.AI_PROVIDER_MODE || "").trim().toLowerCase() === "mock") ||
+    ["1", "true"].includes((env.LLM_MOCK || "").trim().toLowerCase()) ||
+    ["1", "true"].includes((env.MOCK_PROVIDERS || "").trim().toLowerCase());
+  if (mockEnabled && isProductionRuntime(env)) {
+    throw new Error(
+      "[ai-providers] FATAL: mock provider mode (AI_PROVIDER_MODE=mock / MOCK_PROVIDERS / LLM_MOCK) " +
+      "is enabled in a production/Railway runtime. Mock mode never makes real scoring calls and would " +
+      "persist non-scores over production data — refusing to start. Unset the mock flag(s) in this environment.",
+    );
+  }
+}
+
+// ─── ItemB part 2: unambiguous non-scoring sentinel for mock/stub responses ──
+// A mock/stub provider response must NEVER be coerceable to a real score. The
+// mock returns this explicit JSON sentinel for every `json:true` completion; the
+// scorer (server/lib/analyzer.ts) recognises it via `isUnscoredSentinel` and
+// resolves the measure to an ABSTAINED "Insufficient evidence" cell (excluded
+// from the answered-measures denominator) rather than a score-0 "No".
+export const UNSCORED_SENTINEL = "__CIQ_UNSCORED__";
+
+// True when a parsed model response is the explicit non-scoring sentinel (mock /
+// stub mode). Shared so analyzer and tests use one definition.
+export function isUnscoredSentinel(parsed: any): boolean {
+  if (!parsed || typeof parsed !== "object") return false;
+  return (
+    parsed.unscored === true ||
+    parsed.ciq_unscored === true ||
+    parsed.verdict === UNSCORED_SENTINEL
+  );
+}
+
 // ─── Provider Interface ──────────────────────────────────────────────────────
 
 export interface AIProvider {
@@ -272,6 +365,53 @@ export interface AIProvider {
     // Absent ⇒ identical behaviour to before.
     signal?: AbortSignal;
   }): Promise<string>;
+}
+
+// ─── Mock Provider (CI / offline only) ───────────────────────────────────────
+// Returns a deterministic, schema-plausible response without any network I/O.
+// Used only when providerMockModeEnabled() is true.
+class MockProvider implements AIProvider {
+  name: string;
+  model: string;
+  family: string;
+  constructor(name: string, model: string, family: string) {
+    this.name = name;
+    this.model = model;
+    this.family = family;
+  }
+  isAvailable(): boolean {
+    return true;
+  }
+  async complete(opts: {
+    system: string;
+    prompt: string;
+    maxTokens?: number;
+    json?: boolean;
+    temperature?: number;
+    allowTruncated?: boolean;
+    onUsage?: (rawUsage: any) => void;
+    onMeta?: (m: { finishReason?: string | null; truncated?: boolean }) => void;
+    signal?: AbortSignal;
+  }): Promise<string> {
+    if (opts.signal?.aborted) {
+      throw cancellationFromSignal(opts.signal, `mock:${this.name}`);
+    }
+    opts.onUsage?.({ prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, mock: true });
+    opts.onMeta?.({ finishReason: "stop", truncated: false });
+    // ItemB part 2: a mock JSON response must be UNAMBIGUOUSLY NON-SCORING so the
+    // scorer can never coerce it to a real verdict. Previously this returned "{}"
+    // which the scorer read as score 0 → a valid-looking "No" that could persist.
+    // Now it returns an explicit unscored sentinel (recognised by
+    // isUnscoredSentinel → abstained "Insufficient evidence", excluded from the
+    // answered denominator). Prose callers still get a short no-op string.
+    return opts.json
+      ? JSON.stringify({
+          unscored: true,
+          verdict: UNSCORED_SENTINEL,
+          evidenceSummary: `[mock:${this.name}] non-scoring stub — measure left unscored`,
+        })
+      : `[mock:${this.name}] no-op response`;
+  }
 }
 
 // ─── Claude Provider ─────────────────────────────────────────────────────────
@@ -716,7 +856,8 @@ function initProviders() {
   providers.set("openai", openai);
 
   // Mistral (supports up to 8K output tokens by default)
-  if (!process.env.MISTRAL_API_KEY) process.env.MISTRAL_API_KEY = "su87mOP2zoe9nQmj0nQWyIbpETWovjJd";
+  // No baked-in fallback key: MISTRAL_API_KEY must come from the environment.
+  // When it is unset, collectApiKeys() returns [] and the provider reports unavailable (P0.2).
   const mistral = new OpenAICompatibleProvider({
     name: "mistral",
     model: "mistral-large-latest",
@@ -733,7 +874,8 @@ function initProviders() {
   providers.set("gemini", gemini);
 
   // MiniMax (supports up to 16K output tokens)
-  if (!process.env.MINIMAX_API_KEY) process.env.MINIMAX_API_KEY = "sk-api-25Re2DovSZz4FyuaVEX1YmEgkjLYEqSL-wQzDZnALk88MQJmdYZUg27T11hJoXdzvVoapO-l2ARhml3AdeLESQ6sMg8zJuoNGIzVCUB7Ygy_nTAWLFo4QSE";
+  // No baked-in fallback key: MINIMAX_API_KEY must come from the environment.
+  // When it is unset, collectApiKeys() returns [] and the provider reports unavailable (P0.2).
   const minimax = new OpenAICompatibleProvider({
     name: "minimax",
     model: "MiniMax-Text-01",
@@ -942,6 +1084,21 @@ function initProviders() {
     maxOutputTokens: 4096,
   });
   providers.set("kimi", kimi);
+
+  // ItemB part 1: refuse to activate mock mode in a production/Railway runtime.
+  // Throws a hard startup error BEFORE any provider is replaced.
+  assertMockModeSafe();
+
+  // CI / offline: replace every real provider with a network-free mock so no
+  // test can make a paid call. OFF by default (see providerMockModeEnabled).
+  if (providerMockModeEnabled()) {
+    const names = Array.from(providers.keys());
+    for (const name of names) {
+      const real = providers.get(name)!;
+      providers.set(name, new MockProvider(real.name, real.model, real.family));
+    }
+    console.warn(`[ai-providers] MOCK MODE active — ${names.length} providers replaced with network-free mocks (no paid calls).`);
+  }
 }
 
 initProviders();
@@ -969,7 +1126,7 @@ export function __setProvidersForTests(list: AIProvider[]): () => void {
 }
 
 /** TEST-ONLY: the real transport classes, for adapter-level abort tests. */
-export const __providerClassesForTests = { ClaudeProvider, OpenAICompatibleProvider, GeminiProvider };
+export const __providerClassesForTests = { ClaudeProvider, OpenAICompatibleProvider, GeminiProvider, MockProvider };
 
 export function getAvailableProviders(): AIProvider[] {
   return Array.from(providers.values()).filter((p) => p.isAvailable());
@@ -1252,6 +1409,20 @@ export async function completeScoring(
       }
     } else {
       errors.push(`${providerName}: not available`);
+    }
+
+    // EXPERIMENT_NO_FALLBACK: for paired-comparison runs the arm must be graded
+    // ONLY by its designated primary provider. The primary has already exhausted
+    // its bounded retries above; rather than contaminating the arm by falling back
+    // to a different provider/model, abort this call with a typed error so the
+    // caller can exclude (abort) the company for this arm. Default off → the
+    // fallback chain below runs exactly as before in production / normal runs.
+    if (experimentNoFallbackEnabled()) {
+      throw new ProviderScoringError(
+        providerName,
+        lastFailureClass,
+        `[EXPERIMENT_NO_FALLBACK] primary ${providerName} exhausted after retries; fallback disabled: ${errors.join(' | ')}`,
+      );
     }
 
     // Configuration-driven fallback: use PROVIDER_FALLBACK_ORDER to determine

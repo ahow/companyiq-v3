@@ -27,11 +27,14 @@
  */
 
 import * as storage from "../storage.js";
+import { restoreCompanyToLastCompleted } from "./restore-completed.js";
 import { coerceDataPatterns } from "./framework-data-patterns.js";
 import { getDiagContext, setDiagStage, diagTags, startStageTimer, runWithChildTimer } from "./diag-context.js";
 import { faultTimeoutMs, maybeFireCancel } from "./fault-inject.js";
+import { resolveDeadlines } from "./deadlines.js";
 import { LifecycleCancelledError, isLifecycleCancelledError, requireOwnershipForBatchWrite, revokeAttempt, createOperationScope, OperationAbortedError, isOperationAbortedError, type OperationScope } from "./lifecycle-fence.js";
 import { searchCompanyDocuments, runTargetedDisclosureQuery, resolveCikForCompany, type DiscoveryResult } from "./discovery.js";
+import { persistDiscoveryDiagnostics, persistDiscoveryDiagnosticsEnabled } from "./discovery-diagnostics.js";
 import {
   getRequirementsForJurisdiction,
   verifyLatestPrimaryDisclosure,
@@ -113,7 +116,16 @@ export function isIssuerSummaryFromDiagnosticsEnabled(): boolean {
 // PDFs can take 60–90s to download, so the per-document timeout must exceed the
 // processor's binary fetch timeout (FETCH_TIMEOUT_BINARY, default 90s) to let a
 // legitimately slow download finish instead of being cut off and marked dead.
-const PIPELINE_TIMEOUT_MS = parseInt(process.env.PIPELINE_TIMEOUT_MS || "540000", 10); // 9 min
+// P0.3 (timeout inversion): both pipeline deadlines come from the single source of
+// truth in deadlines.ts. PIPELINE_TIMEOUT_MS is the HARD backstop (= soft + flush
+// grace) enforced by the withTimeout guillotine below; PIPELINE_SOFT_DEADLINE_MS is
+// the SOFT deadline that fires FIRST, flipping an abort flag so the pipeline flushes
+// its partial scores (F3 abort-flush → analysisStatus='partial') and returns a
+// terminal-but-saved result BEFORE the hard backstop — which in turn is below the
+// job watchdog. See deadlines.ts for the ordering guarantee and prod-sizing rationale.
+const _DEADLINES = resolveDeadlines();
+const PIPELINE_TIMEOUT_MS = _DEADLINES.pipelineHardTimeoutMs; // HARD backstop
+const PIPELINE_SOFT_DEADLINE_MS = _DEADLINES.pipelineDeadlineMs; // SOFT: flush partial first
 const FETCH_PHASE_BUDGET_MS = parseInt(process.env.FETCH_PHASE_BUDGET_MS || "360000", 10); // 6 min default; prod=1200000 (20 min)
 // Longer fetch-phase budget used ONLY for re-examine / re-run (recheck) jobs.
 // First-pass batch jobs keep FETCH_PHASE_BUDGET_MS; recheck jobs run alone with
@@ -473,7 +485,13 @@ async function runFetchPhase(opts: {
   console.log(`[${companyName}] ${cachedDocs.length} cached documents available from previous runs`);
 
   if (cancelCheck?.()) {
-    await storage.updateCompany(companyId, workspaceId, { analysisStatus: "idle" });
+    // Cancelled mid-fetch: do NOT blindly force 'idle' — if the company already has
+    // a COMPLETED result from an earlier run, restore that (status + score) instead
+    // of degrading it. Only a company with no prior completed run falls back to
+    // 'idle'. See server/lib/restore-completed.ts (MICHELIN company 145 regression).
+    // Scope the restore to THIS framework so a completed run under a different
+    // framework can never leak its score onto the cancelled run.
+    await restoreCompanyToLastCompleted(companyId, { frameworkId: framework.id, fallbackStatus: "idle" });
     return { fetchedCount: 0, totalAccepted: 0 };
   }
 
@@ -1283,7 +1301,10 @@ async function runFetchPhase(opts: {
   }
 
   if (cancelCheck?.()) {
-    await storage.updateCompany(companyId, workspaceId, { analysisStatus: "idle" });
+    // Cancelled mid-fetch (post-discovery): restore last completed state if one
+    // exists instead of degrading to 'idle'. See restore-completed.ts / company 145.
+    // Scope to THIS framework so a different framework's completed score can't leak.
+    await restoreCompanyToLastCompleted(companyId, { frameworkId: framework.id, fallbackStatus: "idle" });
     return { fetchedCount: 0, totalAccepted: discoveryResult.documents.length };
   }
 
@@ -2869,10 +2890,64 @@ async function runFetchPhase(opts: {
   // Update status to fetched
   await storage.updateCompany(companyId, workspaceId, { analysisStatus: "fetched" });
 
+  // Discovery diagnostics (default-on; PERSIST_DISCOVERY_DIAGNOSTICS !== "false").
+  // Persist, per run and per company, which candidate URLs were discovered and
+  // the outcome of each fetch, so a collapsed fetch stage leaves a visible row
+  // (many discovered, few fetched_ok, many failed) instead of a silent empty
+  // corpus. Strictly best-effort: it must never break or slow the analysis, so
+  // the whole block is wrapped and errors are swallowed inside the helper.
+  if (persistDiscoveryDiagnosticsEnabled()) {
+    try {
+      const { db: diagDbRead } = await import("../db.js");
+      const { sql: diagSql } = await import("drizzle-orm");
+      const diagRows: any = await diagDbRead.execute(diagSql`
+        SELECT url, title, type, gate_verdict, fetch_status, failure_reason
+        FROM documents
+        WHERE company_id = ${companyId}
+      `);
+      const candidates = (diagRows?.rows ?? []).map((r: any) => ({
+        url: r.url,
+        title: r.title ?? null,
+        type: r.type ?? null,
+        gateVerdict: r.gate_verdict ?? null,
+        fetchStatus: r.fetch_status ?? null,
+        failureReason: r.failure_reason ?? null,
+      }));
+      await persistDiscoveryDiagnostics({
+        companyId,
+        batchId: batchId ?? null,
+        frameworkId: (framework as any)?.id ?? null,
+        candidates,
+      });
+    } catch (diagErr: any) {
+      console.warn(`[${companyName}] discovery-diagnostics: skipped (non-fatal): ${diagErr?.message || diagErr}`);
+    }
+  }
+
   // PR 1 · Change 1c: return the resolved issuerProfile so runAnalysisPipeline
   // can thread it into the analyze phase for the pre-BM25 sanity gate. Optional
   // — discoveryResult.issuerProfile is itself optional and may be undefined.
   return { fetchedCount: totalFetched, totalAccepted: totalFetched, issuerProfile: discoveryResult.issuerProfile, corpusReadiness };
+}
+
+/**
+ * Finalize invariant (completed-analysis-job-with-no-stored-result fix).
+ *
+ * A genuinely scored run ALWAYS produces at least one per-measure score row —
+ * even an evidence-backed 0% company yields a full set of "No"-verdict rows. So
+ * an EMPTY score set at the persist/finalize step on the normal completion path
+ * means the scoring pass produced nothing to store. Finalising it anyway is the
+ * production bug this guards: the framework-scoped `replaceMeasureScoresFenced`
+ * deletes any prior result for the (company, framework) and inserts nothing,
+ * then the run is marked `completed` and the worker records the job `completed`
+ * — a terminal success carrying zero stored scores (and the previous good
+ * result wiped). The operator abort-flush path is EXEMPT: it is a deliberate
+ * partial-finalisation that persists whatever partial scores exist.
+ *
+ * @returns true iff finalisation must be REFUSED (scored run with no rows).
+ */
+export function shouldRefuseEmptyFinalize(scoreRowCount: number, aborted: boolean): boolean {
+  return scoreRowCount === 0 && !aborted;
 }
 
 // ─── Phase 2: Analyze Documents (Framework-Specific) ────────────────────────
@@ -4064,6 +4139,33 @@ async function runAnalyzePhase(opts: {
 
   setDiagStage("score-write");
   console.log(`[DIAG][score-write] company=${companyId} rows=${scoreRows.length} ${diagTags()}`);
+
+  // ─── Finalize invariant: no COMPLETED job without a persisted result ─────────
+  // A genuinely scored run ALWAYS yields ≥1 per-measure row: even an
+  // evidence-backed 0% company produces a full set of "No"-verdict rows (that is
+  // the whole point of the valid-zero handling above). An EMPTY scoreRows set on
+  // THIS (normal, non-aborted) completion path therefore means the scoring pass
+  // produced nothing to persist — and continuing would silently create the
+  // "completed analysis job with no stored result" bug seen in prod (seed:
+  // MICHELIN / company 145, cancelled batch 2763, framework 26): the fenced
+  // replace below is framework-scoped, so `replaceMeasureScoresFenced(…, [])`
+  // DELETEs any prior result for this (company, framework) and inserts nothing
+  // yet returns `true`, after which the code falls through to mark the company
+  // 'completed' and the worker calls completeJob — a terminal success carrying
+  // zero stored scores, which also wipes the previous good result.
+  //
+  // Refuse to finalize: write NOTHING (no destructive empty replace, prior
+  // result preserved) and return null, which runAnalysisPipeline maps to a
+  // non-success ("Analysis produced no results", failureType 'scoring_error').
+  // The job is then retried/failed by the worker — never recorded 'completed'
+  // with no result. The abort-flush path (analysis.aborted) is intentionally
+  // excluded: it is a deliberate operator partial-finalisation with its own
+  // semantics and persists whatever partial scores exist just below.
+  if (shouldRefuseEmptyFinalize(scoreRows.length, analysis.aborted === true)) {
+    console.error(`[${companyName}] FINALIZE GUARD: scoring produced 0 measure rows — refusing to persist an empty result or mark completed (company=${companyId}, fw=${framework.id}, batch=${batchId ?? "none"}). Job will fail/retry instead of completing with no stored result.`);
+    return null;
+  }
+
   if (scoreOwnership) {
     const persisted = await storage.replaceMeasureScoresFenced(scoreOwnership, companyId, framework.id, scoreRows);
     if (!persisted) {
@@ -4643,6 +4745,18 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
   let pipelineTimedOut = false;
   const effectiveCancel = () => (cancelCheck?.() ?? false) || pipelineTimedOut;
 
+  // P0.3 (timeout inversion): the SOFT pipeline deadline. It fires BEFORE the hard
+  // withTimeout backstop (and well before the job watchdog). When it fires we flip
+  // this flag, which composes into the abortCheck threaded to runAnalyzePhase, so
+  // the scoring loop stops at its next checkpoint and takes the EXISTING F3
+  // abort-flush path — persisting the measures scored so far and marking the company
+  // 'partial' (a terminal-but-saved result) instead of being hard-killed by the
+  // watchdog with all partial work lost. The hard withTimeout below remains only as
+  // a last-resort backstop if the flush itself wedges. The timer is armed and
+  // cleared alongside the hard guillotine further down.
+  let pipelineSoftDeadlineHit = false;
+  const softAbortCheck = () => (abortCheck?.() ?? false) || pipelineSoftDeadlineHit;
+
   // PR 1 · Change 4: instantiate the per-batch dedupe registry ONCE per pipeline
   // run. Threaded into runAnalyzePhase → analyzeCompanyMeasures so re-retrieval
   // can fire at most 1x per (company, measure) per batch. Cost gate.
@@ -4820,7 +4934,9 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
         boostScoringTokens,
         // Job-lifecycle F3 (abort-flush): per-job operator abort check, threaded
         // SEPARATELY from cancelCheck (a batch cancel discards; a job abort flushes).
-        abortCheck,
+        // P0.3: composed with the SOFT pipeline-deadline flag so a deadline flush
+        // takes the SAME partial-save path as an operator abort.
+        abortCheck: softAbortCheck,
       });
 
       if (!analysis) {
@@ -4930,9 +5046,22 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
     }
   })());
 
-  // Apply the hard pipeline timeout
+  // Apply the hard pipeline timeout (BACKSTOP). This is the last-resort guillotine
+  // below the job watchdog; it only fires if the SOFT-deadline partial-save flush
+  // (below) itself wedges past the grace window.
   // TEST-ONLY: equals PIPELINE_TIMEOUT_MS unless DIAG_FAULT_INJECT targets this batch/job.
-  const pipelineDeadlineMs = faultTimeoutMs("pipeline_timeout", PIPELINE_TIMEOUT_MS, { batchId, companyId });
+  const pipelineHardMs = faultTimeoutMs("pipeline_timeout", PIPELINE_TIMEOUT_MS, { batchId, companyId });
+  // P0.3: arm the SOFT deadline so a slow job flushes partial scores FIRST. Fires
+  // strictly before the hard backstop (soft = hard - flush grace, by construction in
+  // deadlines.ts). unref so it can never keep the process alive on its own; cleared
+  // in the finally once the race settles. A fault-injected tiny hard backstop still
+  // wins the race (soft stays at its real value), preserving existing timeout tests.
+  let pipelineSoftTimer: NodeJS.Timeout | undefined = setTimeout(() => {
+    pipelineSoftDeadlineHit = true;
+    const elapsed = Math.round((Date.now() - pipelineStart) / 1000);
+    console.warn(`[${companyName}] PIPELINE SOFT DEADLINE after ${elapsed}s (limit ${Math.round(PIPELINE_SOFT_DEADLINE_MS / 1000)}s) — signalling partial-save abort-flush before hard backstop/watchdog`);
+  }, PIPELINE_SOFT_DEADLINE_MS);
+  pipelineSoftTimer.unref?.();
   // Lifecycle — REVOCATION PATHS (independent; all converge on revokeAttempt):
   //   #1 worker JOB_TIMEOUT watchdog  → worker.ts processJob watchdog timer
   //      (revokeAttempt(lifecycle, "job_watchdog_timeout")).
@@ -4951,7 +5080,7 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
   try {
     const diagResult = await withTimeout(
       pipelinePromise,
-      pipelineDeadlineMs,
+      pipelineHardMs,
       `[${companyName}] pipeline`,
       () => revokeAttempt(pipelineLifecycle, "pipeline_timeout"),
     );
@@ -4982,8 +5111,8 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
         error: JSON.stringify({
           type: "timeout",
           elapsedSeconds: elapsed,
-          limitSeconds: Math.round(pipelineDeadlineMs / 1000),
-          message: `Pipeline timed out after ${elapsed}s (limit: ${pipelineDeadlineMs / 1000}s)`,
+          limitSeconds: Math.round(pipelineHardMs / 1000),
+          message: `Pipeline timed out after ${elapsed}s (limit: ${pipelineHardMs / 1000}s)`,
         }),
       });
       return {
@@ -4996,5 +5125,9 @@ export async function runAnalysisPipeline(opts: PipelineOptions): Promise<Pipeli
       };
     }
     throw timeoutError;
+  } finally {
+    // P0.3: disarm the soft-deadline timer once the race has settled (success,
+    // partial-flush, hard timeout, or throw) so it can never fire late.
+    if (pipelineSoftTimer) { clearTimeout(pipelineSoftTimer); pipelineSoftTimer = undefined; }
   }
 }

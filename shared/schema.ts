@@ -843,3 +843,29 @@ export type CorpusReplayProvenance = {
   sourceBatchId: number;
   sourceCorpusFingerprint: string;
 };
+
+// ─── Discovery diagnostics ────────────────────────────────────────────────
+// Per-run, per-company discovery provenance + per-URL fetch outcome. Makes a
+// collapsed fetch stage visible (many discovered, few fetched_ok, many failed)
+// instead of a silent empty corpus. Written best-effort behind the default-on
+// PERSIST_DISCOVERY_DIAGNOSTICS flag (see server/lib/discovery-diagnostics.ts).
+// company_id / batch_id / job_id / framework_id are plain integers (no FKs) so a
+// diagnostics insert never fails on a cleaned referenced row and never blocks
+// those rows from being deleted. See migration 20261201_discovery_diagnostics.ts.
+export const discoveryDiagnostics = pgTable("discovery_diagnostics", {
+  id: serial("id").primaryKey(),
+  batchId: integer("batch_id"),
+  jobId: integer("job_id"),
+  companyId: integer("company_id").notNull(),
+  frameworkId: integer("framework_id"),
+  runTag: text("run_tag"),
+  urlsDiscovered: integer("urls_discovered").notNull().default(0),
+  urlsFetchedOk: integer("urls_fetched_ok").notNull().default(0),
+  urlsFailed: integer("urls_failed").notNull().default(0),
+  // Array of { url, title, type, gateVerdict, outcome, failureReason, httpStatus }.
+  candidates: jsonb("candidates").notNull().default(sql`'[]'::jsonb`),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  batchIdx: index("idx_discovery_diagnostics_batch").on(table.batchId, table.companyId),
+  companyIdx: index("idx_discovery_diagnostics_company").on(table.companyId, table.createdAt),
+}));

@@ -13,7 +13,13 @@ import { z1WithinDocReweightEnabled, z1ThematicBoost, z1BoilerplatePenalty,
   reportingPeriodWebpageFetchdateFallbackEnabled,
   retrievalDeterministicRankEnabled, stablePassageTiebreak,
   chunkingDeterministicEnabled, compareDocsForStableChunking,
-  extractionOverlapInstrumentEnabled } from "./scoring-fix-flags.js";
+  extractionOverlapInstrumentEnabled,
+  // RETRIEVAL_PRIMARY_DISCLOSURE profile group (default OFF)
+  retrievalPrimaryDisclosureEnabled,
+  rpdJunkFilterEnabled, rpdForceIncludeEnabled, rpdForceIncludePerMeasureCap,
+  rpdForceIncludeChunksPerDoc, rpdRecencyPreferEnabled } from "./scoring-fix-flags.js";
+import { isJunkDoc as rpdIsJunkDoc, isPrimaryDisclosureTier as rpdIsPrimaryDisclosureTier,
+  supersededEditionDocIndexes as rpdSupersededEditionDocIndexes } from "../../shared/retrieval-primary-disclosure.js";
 import { evidenceWithinReportingPeriod, documentInEntityScope,
   type ReportingPeriod, type EntityScopeContext } from "./framework-rules.js";
 import { QuoteLedger, passagesAreAdjacent, type PassageSpan } from "./retrieval-funnel.js";
@@ -153,7 +159,7 @@ export interface ChunkSanityResult {
   rejected: Array<{
     docUrl: string | null;
     docTitle: string | null;
-    reason: "vintage" | "weak-entity" | "no-entity";
+    reason: "vintage" | "weak-entity" | "no-entity" | "junk";
     detail: string;   // human-readable, for diagnostics
     chunkCount: number; // how many chunks from this doc were dropped
   }>;
@@ -257,6 +263,25 @@ export function applyChunkSanityGate(
       : null;
     const year = extractDocYear(g.docUrl, g.docTitle, currentYear);
     const age = year !== null ? currentYear - year : null;
+
+    // B1 defensive junk check (RETRIEVAL_PRIMARY_DISCLOSURE, default OFF). The
+    // primary junk filter runs upstream in summarizeDocumentsCompute before the
+    // BM25 pool is built; this is a belt-and-braces drop so a nav/search/sitemap/
+    // ToU/topic-probe/link-farm document that reaches the gate (e.g. via a path
+    // that bypasses the upstream filter) is never scored. Flag OFF → skipped →
+    // byte-identical behaviour.
+    if (rpdJunkFilterEnabled() && rpdIsJunkDoc(g.docUrl, g.docTitle)) {
+      rejected.push({
+        docUrl: g.docUrl,
+        docTitle: g.docTitle,
+        reason: "junk",
+        detail: "deterministic junk (nav/search/sitemap/terms/topic-probe/link-farm)",
+        chunkCount: g.chunks.length,
+      });
+      // Not added to rejectedGroups: a junk page must never be resurrected by the
+      // fail-open least-bad safety net below.
+      continue;
+    }
 
     // Decision priority: entity mismatch dominates, then vintage, then soft flags.
     if (entityScore !== null && entityScore < 20) {
@@ -1035,6 +1060,20 @@ export interface EvidencePack {
   // and inclusion/drop status, plus the blended-score gap at the budget cut.
   // Diagnostic-only; never influences scoring. Absent when rescoring is off.
   chunkRankAudit?: ChunkRankAudit;
+  // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): the ORDERED candidate chunks the
+  // profile pack builder actually selected into this pack (the real Chunk objects,
+  // not previews). Populated ONLY when retrievalPrimaryDisclosureEnabled() is true,
+  // so with the profile OFF this field is ABSENT and the serialized pack is
+  // byte-identical to before. Consumed by rescorePackWithLLM to RE-RANK the
+  // profile-built candidate set instead of rebuilding a fresh BM25 pool from
+  // combinedText. The analyzer strips this field after rescoring so it never flows
+  // into the verdict cache / DB. Non-serialized by contract.
+  profileCandidateChunks?: Chunk[];
+  // RETRIEVAL_PRIMARY_DISCLOSURE (graded-packs diagnostic): doc URLs of the chunks
+  // actually INCLUDED in the re-ranked pack, populated by rescorePackWithLLM on the
+  // profile re-rank path only. Lets the graded-packs harness detect which primary
+  // disclosures reached a graded pack. Diagnostic-only; absent when profile OFF.
+  gradedIncludedDocUrls?: string[];
 }
 
 // Task F: ordered rescore-candidate audit attached to an EvidencePack.
@@ -2353,6 +2392,95 @@ export function buildEvidencePackForMeasure(opts: {
     // worker logs. Aggregate diag remains in the passageDiagnostics sidecar.
   }
 
+  // Step 0.6 (B2(b) — RETRIEVAL_PRIMARY_DISCLOSURE, default OFF) — PRIMARY-
+  // DISCLOSURE FORCE-INCLUDE RESERVE. Analogous to the SEC Item-1A Step-0 reserve
+  // and the I60 topic-primary reserve above, but keyed on the PRIMARY-DISCLOSURE
+  // TIER (annual report / URD / registration document / 10-K/20-F/40-F /
+  // sustainability-TCFD-ESRS-CSRD / regulatory filing — shared/retrieval-primary-
+  // disclosure.ts isPrimaryDisclosureTier). This guarantees a fw26/fw21 primary
+  // disclosure the same handful of per-measure slots an SEC 10-K gets today, so
+  // once Option 1 makes the full document chunkable (e.g. MICHELIN's URD TCFD
+  // chapter at ~42% depth) its chunks reach the pack regardless of BM25 rank
+  // against a keyword-dense marketing microsite. Slots are re-allocated INSIDE the
+  // existing EVIDENCE_TOP_K / EVIDENCE_MAX_CHARS budget (token-flat). Flag OFF →
+  // this whole block is skipped → byte-identical.
+  if (rpdForceIncludeEnabled()) {
+    // Primary-disclosure docs present in this measure's chunk set.
+    const docMeta = new Map<number, { url?: string; title?: string }>();
+    const primaryDisclosureDocIndexes = new Set<number>();
+    for (const c of chunks) {
+      if (!docMeta.has(c.docIndex)) docMeta.set(c.docIndex, { url: c.docUrl, title: c.docTitle });
+      if (rpdIsPrimaryDisclosureTier(c.docUrl, c.docTitle)) primaryDisclosureDocIndexes.add(c.docIndex);
+    }
+    // B5 in-corpus recency (default OFF, part of the same group): when ≥2 editions
+    // of the same disclosure family are in corpus, drop the SUPERSEDED (strictly
+    // older dated) editions from the reserve so the latest is preferred. Never
+    // removes the only copy, and an undated edition is never superseded.
+    let reserveDocIndexes = primaryDisclosureDocIndexes;
+    if (rpdRecencyPreferEnabled() && primaryDisclosureDocIndexes.size > 1) {
+      const docs = [...primaryDisclosureDocIndexes].map((di) => ({
+        docIndex: di,
+        url: docMeta.get(di)?.url,
+        title: docMeta.get(di)?.title,
+      }));
+      const superseded = rpdSupersededEditionDocIndexes(docs);
+      if (superseded.size > 0) {
+        reserveDocIndexes = new Set([...primaryDisclosureDocIndexes].filter((di) => !superseded.has(di)));
+      }
+    }
+
+    if (reserveDocIndexes.size > 0) {
+      const PD_PER_MEASURE_CAP = rpdForceIncludePerMeasureCap();
+      const PD_CHUNKS_PER_DOC = rpdForceIncludeChunksPerDoc();
+      // Group reservable chunks by doc; within each doc sort by BM25 score DESC
+      // (deterministic tiebreak by seqInDoc ASC) and keep the top-N.
+      type PDReserved = { idx: number; docIndex: number; score: number; text: string };
+      const byDoc = new Map<number, PDReserved[]>();
+      for (const item of scored) {
+        if (!reserveDocIndexes.has(item.docIndex)) continue;
+        const arr = byDoc.get(item.docIndex) || [];
+        arr.push({ idx: item.idx, docIndex: item.docIndex, score: item.score, text: item.text });
+        byDoc.set(item.docIndex, arr);
+      }
+      const perDocSorted: PDReserved[][] = [];
+      for (const [, list] of byDoc) {
+        list.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          return (chunks[a.idx].seqInDoc ?? a.idx) - (chunks[b.idx].seqInDoc ?? b.idx);
+        });
+        perDocSorted.push(list.slice(0, PD_CHUNKS_PER_DOC));
+      }
+      // Deterministic round-robin across docs (docIndex ASC) so one doc cannot
+      // monopolise the reserve.
+      perDocSorted.sort((a, b) => (a[0]?.docIndex ?? 0) - (b[0]?.docIndex ?? 0));
+      const reservePool: PDReserved[] = [];
+      const maxPerDocLen = Math.max(0, ...perDocSorted.map((l) => l.length));
+      for (let col = 0; col < maxPerDocLen; col++) {
+        for (const list of perDocSorted) {
+          if (col < list.length) reservePool.push(list[col]);
+        }
+      }
+      let pdReserved = 0;
+      for (const r of reservePool) {
+        if (pdReserved >= PD_PER_MEASURE_CAP) break;
+        if (selected.length >= topK) break;
+        if (evidenceLen + r.text.length > totalBudget) continue;
+        const existing = scored.find((s) => s.idx === r.idx);
+        if (!existing) continue;
+        if (selected.includes(existing)) continue;
+        const used = perDocCount.get(r.docIndex) || 0;
+        if (used >= capForDoc(r.docIndex) + 1) continue; // primary-aware cap (+1 reserve relaxation)
+        selected.push(existing);
+        perDocCount.set(r.docIndex, used + 1);
+        evidenceLen += r.text.length + 2;
+        pdReserved++;
+      }
+      if (pdReserved > 0) {
+        console.log(`[primary-disclosure-reserve] ${measure.measureId}: force-included ${pdReserved} chunk(s) from ${reserveDocIndexes.size} primary-disclosure doc(s)`);
+      }
+    }
+  }
+
   // Step 1 — Topic floor: guarantee a few of the most topic-dense chunks are in
   // the pack whenever the corpus contains ANY topic-relevant passages. This is
   // the direct fix for "0% with full coverage": the model will always see the
@@ -2575,6 +2703,17 @@ export function buildEvidencePackForMeasure(opts: {
     queryTermCount: uniqueTerms.length,
   };
 
+  // RETRIEVAL_PRIMARY_DISCLOSURE (re-ranking fix): expose the ORDERED candidate
+  // chunk set this profile pack builder selected so rescorePackWithLLM can RE-RANK
+  // it rather than rebuilding a fresh BM25 pool from combinedText (which discarded
+  // the profile's primary-disclosure reserve / junk filter / recency). Gated by the
+  // master flag so the field is ABSENT with the profile OFF — the returned object is
+  // then byte-identical to before. These are references to the real Chunk objects in
+  // `chunks`, in selection order.
+  const profileCandidateChunks = retrievalPrimaryDisclosureEnabled()
+    ? selected.map((s) => chunks[s.idx]).filter((c): c is Chunk => Boolean(c))
+    : undefined;
+
   return {
     measureId: measure.measureId,
     text: evidenceText.trim(),
@@ -2587,6 +2726,7 @@ export function buildEvidencePackForMeasure(opts: {
     forceIncludedDocUrl,
     requiredDocPresent,
     passageDiagnostics,
+    ...(profileCandidateChunks ? { profileCandidateChunks } : {}),
   };
 }
 
@@ -2733,6 +2873,71 @@ export function buildEvidencePacksForCategory(opts: {
       docDateByUrl,
     })
   );
+}
+
+/**
+ * R4 (empty-corpus signal) — non-BM25 "use full text for all measures" backfill
+ * pack builder.
+ *
+ * When BM25 retrieval is disabled (settings.useBm25Retrieval === false) the analyzer
+ * builds one evidence pack per measure directly from a slice of the combined corpus,
+ * OUTSIDE buildEvidencePacksForCategory. That path historically carried NO
+ * passageDiagnostics, so an effectively empty corpus reaching scoring through it left
+ * the run-level R4 accumulator (which keys on passageDiagnostics.emptyCorpus) at zero
+ * empty packs — and analysis.emptyCorpus.isEmpty wrongly stayed false, suppressing the
+ * loud signal and the zero-corpus auto-rerun.
+ *
+ * This helper mirrors the sentinel contract of the BM25 path: when the corpus is
+ * effectively empty (no text after trim, or the chunker yields zero chunks) it attaches
+ * the same machine-readable { emptyCorpus: true, emptyCorpusReason } diagnostic the
+ * zero-chunk sentinel path emits. Gated by the SAME LOUD_EMPTY_CORPUS default-on flag
+ * (passed in as loudEmptyCorpusEnabled); when off, packs are built exactly as before
+ * (no passageDiagnostics), so behaviour is byte-identical to the pre-R4 path.
+ *
+ * Exported (and pure) so the empty-corpus signalling on this backfill path is
+ * unit-testable without driving the whole analyzer.
+ */
+export function buildNonBm25EvidencePacks(
+  measures: Array<{ measureId: string }>,
+  combinedText: string,
+  topicTerms: string[],
+  loudEmptyCorpusEnabled: boolean,
+): Array<{
+  measureId: string;
+  text: string;
+  topicHits: number;
+  passageDiagnostics?: {
+    topChunks: never[];
+    docBreakdown: never[];
+    queryTermCount: number;
+    emptyCorpus: boolean;
+    emptyCorpusReason: string;
+  };
+}> {
+  const fullSlice = combinedText.slice(0, 10000);
+  const sliceHits = computeCorpusTopicStats(fullSlice, topicTerms).topicHits;
+  // Effectively empty ⇔ no text after trim, OR the chunker produces zero chunks (the
+  // same two conditions buildEvidencePacksForCategory treats as an empty corpus).
+  const noText = combinedText.trim().length === 0;
+  const isEmptyCorpus =
+    loudEmptyCorpusEnabled && (noText || chunkDocuments(combinedText).length === 0);
+  const emptyCorpusReason = noText ? "no_corpus_text" : "chunker_yielded_zero_chunks";
+  return measures.map((m) => ({
+    measureId: m.measureId,
+    text: fullSlice,
+    topicHits: sliceHits,
+    ...(isEmptyCorpus
+      ? {
+          passageDiagnostics: {
+            topChunks: [] as never[],
+            docBreakdown: [] as never[],
+            queryTermCount: 0,
+            emptyCorpus: true,
+            emptyCorpusReason,
+          },
+        }
+      : {}),
+  }));
 }
 
 /**

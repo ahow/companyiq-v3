@@ -8,6 +8,9 @@ import { isMet } from "@shared/verdict";
 // status as CSV/export/API (CV07) and never claims "comprehensive" when there is
 // an unresolved essential gap. Display-only — no score/verdict effect.
 import { summarizeResearchStatus, isLowScoreCompany, LOW_SCORE_ESSENTIAL_THRESHOLD } from "@shared/research-state";
+// Read-only retrieval confidence flags (own-document discovery/starvation signals).
+// Labels shared with the CSV export so the two surfaces never drift. Display-only.
+import { RETRIEVAL_CONFIDENCE_LABELS } from "@shared/retrieval-confidence";
 
 interface CompanyDetailPageProps {
   companyId: number;
@@ -26,7 +29,19 @@ export default function CompanyDetailPage({ companyId, onBack }: CompanyDetailPa
 
   if (!data) return <div className="text-center py-8 text-gray-400">Loading...</div>;
 
-  const { company, scores, documents, researchStatus, evidenceFunnel } = data as any;
+  const { company, scores, documents, researchStatus, evidenceFunnel, retrievalConfidence } = data as any;
+
+  // Read-only retrieval confidence flags (own-document discovery/starvation).
+  // Computed server-side via the SAME shared helper the CSV export uses, so the two
+  // surfaces agree. Display-only; never affects any score/verdict. Only a flag that
+  // actually fired is shown (and only when the server could compute it).
+  const confidence = (retrievalConfidence as any) || null;
+  const showEmptyCorpus = !!confidence?.computable && !!confidence?.emptyCorpusNoDocuments;
+  // Precedence: an empty corpus is the primary/explanatory signal and already implies
+  // "no own document found", so suppress the (redundant) own-document chip when it fires.
+  const showNoOwnDocument = !!confidence?.computable && !!confidence?.noOwnDocumentFound && !showEmptyCorpus;
+  const showLargestOwnDocUnused = !!confidence?.computable && !!confidence?.largestOwnDocumentNotUsed;
+  const showConfidenceFlags = showEmptyCorpus || showNoOwnDocument || showLargestOwnDocUnused;
 
   // Evidence funnel (§3, display-only): per-stage counts + provenance-health
   // signal from the API. Flags issuer-domain docs sitting in the third-party
@@ -183,6 +198,45 @@ export default function CompanyDetailPage({ companyId, onBack }: CompanyDetailPa
             classified <strong>third-party</strong>
             {provHealth?.issuerDomain ? ` (${provHealth.issuerDomain})` : ""}. The low score may reflect a
             provenance-classification problem rather than absent disclosure.
+          </div>
+        </div>
+      )}
+
+      {/* Retrieval confidence flags (read-only, display-only). Own-document
+          discovery/starvation signals computed server-side via the shared helper
+          (same logic as the CSV export). Each chip appears only when its flag fired
+          — never affects any score/verdict. */}
+      {showConfidenceFlags && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 p-4">
+          <div className="text-sm font-semibold uppercase text-amber-600">Retrieval confidence</div>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {showEmptyCorpus && (
+              <span
+                className="inline-flex items-center rounded-full border border-amber-400 bg-amber-200 px-3 py-1 text-xs font-semibold text-amber-900"
+                title="The retrieved corpus is empty — zero documents reached the scorer. This is the primary signal; it implies no own document was found."
+              >
+                {RETRIEVAL_CONFIDENCE_LABELS.emptyCorpusNoDocuments}
+              </span>
+            )}
+            {showNoOwnDocument && (
+              <span
+                className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-3 py-1 text-xs font-medium text-amber-800"
+                title="None of the documents that fed chunks to the scorer is on the company's own domain."
+              >
+                {RETRIEVAL_CONFIDENCE_LABELS.noOwnDocumentFound}
+              </span>
+            )}
+            {showLargestOwnDocUnused && (
+              <span
+                className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-3 py-1 text-xs font-medium text-amber-800"
+                title="The largest own-domain document in the corpus fed zero chunks to the scorer."
+              >
+                {RETRIEVAL_CONFIDENCE_LABELS.largestOwnDocumentNotUsed}
+              </span>
+            )}
+          </div>
+          <div className="mt-2 text-xs text-amber-700">
+            Read-only diagnostic: the company's own disclosures may have been starved out before/at chunking. Does not change the score.
           </div>
         </div>
       )}

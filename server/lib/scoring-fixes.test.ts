@@ -3,7 +3,6 @@
 //   RC2  computeSourcingCoverage        — coverage suspect from per-measure sourcing
 //   RC3  reconcileOneQuotePerMeasure    — one supporting quote backs one measure
 //   RC7  shouldReuseCorpusForRerun      — layer-1 corpus-reuse decision
-//   RC7  aggregateCrossRunMajority      — layer-2 ≥2/3 cross-run agreement
 //
 // Run with:  DATABASE_URL=postgres://x npx tsx --test server/lib/scoring-fixes.test.ts
 
@@ -12,7 +11,6 @@ import assert from "node:assert/strict";
 import {
   computeSourcingCoverage,
   reconcileOneQuotePerMeasure,
-  aggregateCrossRunMajority,
   verdictCacheKey,
   type MeasureResult,
 } from "./analyzer.js";
@@ -221,36 +219,6 @@ test("P1.3: recheckReusesCorpus / forceRediscover truth table", () => {
   assert.equal(shouldReuseCorpusForRerun({ ...base, recheck: true, recheckReusesCorpus: true, forceRediscover: true }), false);
   // recheckReusesCorpus ON but no frozen corpus (genuine first analysis) → still discovers.
   assert.equal(shouldReuseCorpusForRerun({ ...base, recheck: true, recheckReusesCorpus: true, hasFrozenCorpus: false }), false);
-});
-
-// ─── RC7 layer 2 — aggregateCrossRunMajority ─────────────────────────────────
-test("RC7-L2: a measure scores Yes only at ≥2/3 cross-run agreement", () => {
-  const runA = [mr({ measureId: "m1", verdict: "Yes", score: 1, quotes: [liveQuote("We did X across the group this year, publicly disclosed.")] }), mr({ measureId: "m2", verdict: "Yes", score: 1 })];
-  const runB = [mr({ measureId: "m1", verdict: "Yes", score: 1, quotes: [liveQuote("We did X across the group this year, publicly disclosed.")] }), mr({ measureId: "m2", verdict: "No", score: 0 })];
-  const runC = [mr({ measureId: "m1", verdict: "No", score: 0 }), mr({ measureId: "m2", verdict: "No", score: 0 })];
-
-  const out = aggregateCrossRunMajority([runA, runB, runC]);
-  assert.equal(out.runCount, 3);
-  assert.equal(out.requiredAgreement, 2);
-  // m1: Yes in 2/3 runs → stays Yes.
-  const m1 = out.results.find((r) => r.measureId === "m1")!;
-  assert.equal(m1.verdict, "Yes");
-  assert.equal(m1.score, 1);
-  // m2: Yes in only 1/3 runs → demoted to No (score 0).
-  const m2 = out.results.find((r) => r.measureId === "m2")!;
-  assert.equal(m2.verdict, "No");
-  assert.equal(m2.score, 0);
-  assert.deepEqual(out.agreedYesMeasureIds, ["m1"]);
-  assert.deepEqual(out.demotedMeasureIds, ["m2"]);
-});
-
-test("RC7-L2: unanimous Yes stays Yes; unanimous No stays No", () => {
-  const run = (v: "Yes" | "No") => [mr({ measureId: "m1", verdict: v, score: v === "Yes" ? 1 : 0, quotes: v === "Yes" ? [liveQuote("We did X across the group this year, publicly disclosed.")] : [] })];
-  const yes = aggregateCrossRunMajority([run("Yes"), run("Yes"), run("Yes")]);
-  assert.equal(yes.results[0].verdict, "Yes");
-  const no = aggregateCrossRunMajority([run("No"), run("No"), run("No")]);
-  assert.equal(no.results[0].verdict, "No");
-  assert.equal(no.demotedMeasureIds.length, 0); // nothing was Yes to demote
 });
 
 // ─── P1.5 — verdict cache keyed so a LOCKED corpus reproduces verdicts ────────

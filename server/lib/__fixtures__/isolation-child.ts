@@ -21,6 +21,29 @@ export async function run(opts: any, h: { isCancelled: () => boolean; lifecycle:
     for (let i = 0; i < 200; i++) { if (h.isCancelled()) return { success: false, error: "Cancelled", documentsProcessed: 0, documentsFresh: 0, documentsCached: 0 }; await sleep(50); }
     return ok();
   }
+  // ── Fix 4: abort-flush through the isolated path. The parent could not send the
+  // abortCheck FUNCTION across serialization:"advanced"; it forwards {t:"abort"}
+  // and job-child reconstructs opts.abortCheck. This fixture proves the
+  // reconstructed callback actually flips true inside the child after abort, while
+  // cancelCheck stays false (abort is DISTINCT from cancel). Reports the observed
+  // state so the test can assert abort-flush semantics (success:true, not Cancelled).
+  if (mode === "abort-echo") {
+    let sawAbort = false;
+    for (let i = 0; i < 200; i++) {
+      if (typeof opts.abortCheck === "function" && opts.abortCheck()) { sawAbort = true; break; }
+      await sleep(50);
+    }
+    // success:true + partial-style flush (NOT a cancel/discard). cancelledAtEnd
+    // proves abort was not conflated with cancel.
+    return ok({ pid: process.pid, sawAbort, abortCheckWasFunction: typeof opts.abortCheck === "function", cancelledAtEnd: h.isCancelled() });
+  }
+  // ── Fix 4: a plain job dispatched with a FUNCTION field in opts (abortCheck)
+  // must START normally — before the fix the init send threw "could not be
+  // cloned", the throw was swallowed, and the child never received init (startup
+  // timeout). Reaching here at all proves init crossed the IPC boundary.
+  if (mode === "fn-field-start") {
+    return ok({ pid: process.pid, abortCheckWasFunction: typeof opts.abortCheck === "function" });
+  }
   if (mode === "ignore-revoke") {
     const g = spawn("sleep", ["300"], { stdio: "ignore" });
     fs.writeFileSync(process.env.FIXTURE_PIDFILE!, JSON.stringify({ child: process.pid, grandchild: g.pid }));

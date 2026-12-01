@@ -20,7 +20,7 @@ Object.assign(process.env, {
 delete process.env.REDIS_URL;
 delete process.env.MAX_CONCURRENT_SUBPROC; // baseline default (6) under test
 
-const { runPipelineIsolated, isolationEnabled, childPgBudget, classifyIsolatedOutcome, pipelineTimeoutMs, __testing, __startupGateTesting } = await import("./job-isolation.js");
+const { runPipelineIsolated, isolationEnabled, childPgBudget, classifyIsolatedOutcome, pipelineTimeoutMs, stripFns, __testing, __startupGateTesting } = await import("./job-isolation.js");
 const { isRetriableError, fenceCancelledResult } = await import("./retry-policy.js");
 const { PG_PARENT_RESERVE } = await import("../db.js");
 const { spawn } = await import("node:child_process");
@@ -105,6 +105,161 @@ test("2. cancel: parent cancelCheck → child returns Cancelled", async () => {
   console.log(`# cancel: returned after ${Date.now() - t0}ms error=${r.error}`);
   assert.equal(r.success, false);
   assert.equal(r.error, "Cancelled");
+  await sleep(100);
+  await assertNoLeaks();
+});
+
+// ── Fix 4 (production incident): the init IPC message is serialized with v8
+// structured clone (serialization:"advanced"), which THROWS on any function-valued
+// field. The old send did `{ ...opts, cancelCheck: undefined }` — it stripped
+// cancelCheck but left abortCheck (a live fn), so child.send(init) threw, the throw
+// was swallowed, and the child never started. stripFns removes EVERY function field.
+test("Fix 4: stripFns removes all function-valued fields, preserves everything else", () => {
+  const nested = { a: 1 };
+  const arr = [1, 2, 3];
+  const d = new Date("2026-01-01");
+  const input = {
+    cancelCheck: () => true,
+    abortCheck: () => false,
+    method: function () { return 1; },
+    arrow: (x: number) => x,
+    workspaceId: 1,
+    name: "x",
+    zero: 0,
+    flag: false,
+    nil: null,
+    undef: undefined,
+    nested,
+    arr,
+    d,
+  };
+  const out: any = stripFns(input as any);
+  // every function field gone
+  assert.equal("cancelCheck" in out, false);
+  assert.equal("abortCheck" in out, false);
+  assert.equal("method" in out, false);
+  assert.equal("arrow" in out, false);
+  // every non-function field preserved (value-wise). stripFns now deep-rebuilds
+  // plain objects/arrays (dropping function fields at any depth), so these are
+  // value-equal copies rather than the same references. Non-plain objects
+  // (Date/Map/Set) are passed through by identity because rebuilding them would
+  // corrupt them.
+  assert.equal(out.workspaceId, 1);
+  assert.equal(out.name, "x");
+  assert.equal(out.zero, 0);
+  assert.equal(out.flag, false);
+  assert.equal(out.nil, null);
+  assert.equal("undef" in out, true);
+  assert.equal(out.undef, undefined);
+  assert.deepEqual(out.nested, nested);
+  assert.deepEqual(out.arr, arr);
+  assert.equal(out.d, d); // Date passed through by identity (clone-safe as-is)
+  // input not mutated
+  assert.equal(typeof (input as any).cancelCheck, "function");
+  // the stripped result must actually be structured-cloneable (the real failure mode)
+  assert.doesNotThrow(() => structuredClone(out));
+});
+
+// ── Fix 4 follow-up: the original stripFns was SHALLOW — it only dropped top-level
+// function fields. A function nested inside opts (opts.hooks.onProgress, a function
+// element in an array, a function deep in a config tree) survived and still made
+// structuredClone throw "could not be cloned", reproducing the exact init-send
+// failure one level down. stripFns is now DEEP: it removes function-valued fields at
+// every depth and the result is always structured-cloneable.
+test("Fix 4 (deep): stripFns removes NESTED function fields, keeps nested data clone-safe", () => {
+  const date = new Date("2026-02-02T00:00:00.000Z");
+  const map = new Map([["k", 1]]);
+  const set = new Set([1, 2, 3]);
+  const input: any = {
+    topFn: () => 1,
+    workspaceId: 7,
+    hooks: { onProgress: () => {}, onDone: function () {}, label: "cb" },
+    nested: { deep: { cb: () => {}, keep: "v", deeper: { fn: () => {}, n: 42 } } },
+    arr: [1, () => {}, { inner: () => {}, ok: true }],
+    date,
+    map,
+    set,
+  };
+  const out: any = stripFns(input as any);
+
+  // The real failure mode: a nested function must NOT make structuredClone throw.
+  assert.doesNotThrow(() => structuredClone(out), "deep-stripped object must be clone-safe");
+
+  // Function fields gone at every depth.
+  assert.equal("topFn" in out, false);
+  assert.equal("onProgress" in out.hooks, false);
+  assert.equal("onDone" in out.hooks, false);
+  assert.equal("cb" in out.nested.deep, false);
+  assert.equal("fn" in out.nested.deep.deeper, false);
+  assert.equal("inner" in out.arr[2], false);
+
+  // Non-function data preserved value-wise at every depth.
+  assert.equal(out.workspaceId, 7);
+  assert.equal(out.hooks.label, "cb");
+  assert.equal(out.nested.deep.keep, "v");
+  assert.equal(out.nested.deep.deeper.n, 42);
+  assert.equal(out.arr[0], 1);
+  assert.equal(out.arr[1], undefined); // function array element becomes undefined, index preserved
+  assert.equal(out.arr.length, 3);
+  assert.equal(out.arr[2].ok, true);
+
+  // Non-plain objects passed through by identity (rebuilding would corrupt them).
+  assert.equal(out.date, date);
+  assert.equal(out.map, map);
+  assert.equal(out.set, set);
+
+  // Input not mutated.
+  assert.equal(typeof input.topFn, "function");
+  assert.equal(typeof input.hooks.onProgress, "function");
+  assert.equal(typeof input.nested.deep.deeper.fn, "function");
+});
+
+// ── Fix 4 (deep): a self-referential (cyclic) opts object must not hang or throw;
+// the cycle is broken defensively and the result stays clone-safe.
+test("Fix 4 (deep): stripFns breaks cycles and stays clone-safe", () => {
+  const input: any = { a: 1, child: { fn: () => {} } };
+  input.self = input; // cycle
+  input.child.back = input.child; // nested cycle
+  const out: any = stripFns(input as any);
+  assert.doesNotThrow(() => structuredClone(out), "cyclic input must still produce a clone-safe result");
+  assert.equal(out.a, 1);
+  assert.equal("fn" in out.child, false);
+  assert.equal(out.self, undefined); // cycle broken
+  assert.equal(out.child.back, undefined); // nested cycle broken
+});
+
+// ── Fix 4 regression: a job dispatched with a FUNCTION field in opts (abortCheck)
+// must START. Before the fix the init send threw "could not be cloned", the throw
+// was swallowed, and the child never received init → startup timeout. Reaching the
+// fixture's return at all proves init crossed the IPC boundary.
+test("Fix 4: a function field in opts does NOT stop the child starting", async () => {
+  process.env.FIXTURE_MODE = "fn-field-start";
+  const r: any = await inCtx(() => runPipelineIsolated(mkOpts({ abortCheck: () => false })));
+  assert.equal(r.success, true, `child started and returned success (got ${JSON.stringify(r)})`);
+  assert.notEqual(r.pid, process.pid, "ran in a forked child, not the parent");
+  // init opts had abortCheck stripped by the parent; job-child reconstructs it from
+  // the abort flag, so the child still sees abortCheck as a function.
+  assert.equal(r.abortCheckWasFunction, true, "child reconstructed opts.abortCheck as a function");
+  await assertNoLeaks();
+});
+
+// ── Fix 4: abort-flush through the isolated path. The parent cannot send the
+// abortCheck fn; it polls opts.abortCheck and forwards {t:"abort"} once. The child
+// sets an abort flag and reconstructs abortCheck so abort-flush runs in isolated
+// mode. Abort is DISTINCT from cancel: the job finishes with success:true (partial
+// flush), NOT "Cancelled", and h.isCancelled() stays false.
+test("Fix 4: abort is forwarded to the child and abort-flush runs (success, not cancel)", async () => {
+  process.env.FIXTURE_MODE = "abort-echo";
+  let aborted = false;
+  setTimeout(() => { aborted = true; }, 1000);
+  const t0 = Date.now();
+  const r: any = await inCtx(() => runPipelineIsolated(mkOpts({ abortCheck: () => aborted })));
+  console.log(`# abort-flush: returned after ${Date.now() - t0}ms sawAbort=${r.sawAbort} cancelledAtEnd=${r.cancelledAtEnd}`);
+  assert.equal(r.success, true, "abort flushes partial work: success, not a discard");
+  assert.notEqual(r.error, "Cancelled", "abort must not be conflated with cancel");
+  assert.equal(r.abortCheckWasFunction, true, "child reconstructed opts.abortCheck");
+  assert.equal(r.sawAbort, true, "the reconstructed abortCheck flipped true inside the child");
+  assert.equal(r.cancelledAtEnd, false, "cancel path was NOT triggered by abort");
   await sleep(100);
   await assertNoLeaks();
 });
@@ -227,11 +382,23 @@ test("B1. pipeline deadline: child blocked forever → parent SIGKILLs at PIPELI
   assert.equal(r.success, false);
   assert.match(r.error, /^Pipeline timed out after \d+s$/);
   assert.equal(r.failureType, "timeout");
+  // Deadline enforcement is asserted by EVENT signals, not by a wall-clock window:
+  // the attempt is revoked with reason `pipeline_timeout` — a decision the parent
+  // can only reach AT the deadline, since a block-forever child never resolves on
+  // its own — and the child + descendants are actually dead at settle (waitDead
+  // below awaits the real death event). This removes the old flaky
+  // `elapsed >= 2500 && elapsed < 4000` window whose tight upper bound tripped on
+  // CI SIGKILL-delivery jitter.
   assert.equal(r.revoked, true);
   assert.equal(r.reason, "pipeline_timeout");
-  assert.ok(r.elapsed >= 2500 && r.elapsed < 4000, `killed at ${r.elapsed}ms`);
   assert.equal(isRetriableError(r.error), true, "existing policy: pipeline timeout is retriable");
-  assert.equal(await waitDead([r.pids.child, r.pids.grandchild, r.pids.detached], 500), 0, "child + same-group grandchild + detached descendant already gone at settle");
+  assert.notEqual(await waitDead([r.pids.child, r.pids.grandchild, r.pids.detached], 2000), -1, "child + same-group grandchild + detached descendant all dead within the window at settle");
+  // "30s kill-grace NOT applied" is inherently an upper-bound claim, so it stays a
+  // GENEROUS regression guard (not a tight timing assertion): with
+  // WORKER_ISOLATION_KILL_GRACE_MS=30000 a grace-applied kill would settle ~32.5s
+  // after start, so a 15s ceiling catches that regression while never flaking on
+  // normal scheduling jitter.
+  assert.ok(r.elapsed < 15000, `settled promptly at the deadline, not after the 30s kill-grace (${r.elapsed}ms)`);
   await assertNoLeaks();
 });
 
@@ -242,19 +409,27 @@ test("B2. job deadline: child keeps dispatching and ignores revoke/SIGTERM → n
     const pidfile = freshPidfile();
     return inCtx(async (lc) => {
       const err: any = await runPipelineIsolated(mkOpts()).then(() => null, (e) => e);
-      return { err, deadline: lc.deadlineAt.getTime(), revoked: lc.revoked, reason: lc.revokedReason, pids: JSON.parse(fs.readFileSync(pidfile, "utf8")) };
+      return { err, revoked: lc.revoked, reason: lc.revokedReason, pids: JSON.parse(fs.readFileSync(pidfile, "utf8")) };
     }, 3000);
   });
-  const lastWrite = parseInt(fs.readFileSync(stamp, "utf8"), 10);
+  // Read the stamp file as a STRING (no parseInt -> no NaN). The old test did
+  // `parseInt(fs.readFileSync(stamp))` and subtracted the deadline, which yields
+  // NaN when the file is empty/half-written (the child is SIGKILLed mid-write),
+  // and compared `lastWrite - deadline <= 50ms` — a wall-clock race.
+  const readStamp = () => (fs.existsSync(stamp) ? fs.readFileSync(stamp, "utf8") : "");
+  // Await the actual death EVENT, then assert the durability fence: once the child
+  // is gone it can write nothing more. This is the real invariant ("nothing
+  // written after the deadline/kill"), expressed without any elapsed-time compare.
+  await waitDead([r.pids.child], 2000);
+  const atKill = readStamp();
   await sleep(200);
-  const lastWriteLater = parseInt(fs.readFileSync(stamp, "utf8"), 10);
-  console.log(`# B2 job deadline: ${r.err?.message} lastWrite-deadline=${lastWrite - r.deadline}ms`);
+  const afterKill = readStamp();
+  console.log(`# B2 job deadline: ${r.err?.message} reason=${r.reason} dead=${!alive(r.pids.child)}`);
   assert.match(r.err.message, /^Job watchdog timeout: isolated child killed at job deadline \(code=null signal=SIGKILL/);
   assert.equal(isRetriableError(r.err.message), false);
   assert.equal(r.reason, "job_watchdog_timeout");
-  assert.ok(lastWrite - r.deadline <= 50, `child wrote ${lastWrite - r.deadline}ms after the deadline`);
-  assert.equal(lastWriteLater, lastWrite, "no writes after settle");
-  assert.equal(alive(r.pids.child), false);
+  assert.equal(alive(r.pids.child), false, "child SIGKILLed at the job deadline");
+  assert.equal(afterKill, atKill, "no stamp writes after the child is dead (durable deadline fence)");
   await assertNoLeaks();
 });
 

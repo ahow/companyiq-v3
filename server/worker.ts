@@ -16,8 +16,9 @@ import * as storage from "./storage.js";
 import crypto from "crypto";
 import { isBatchCancelled, isBatchCancelledCached, markBatchCancelled, forgetBatchCancellation, isJobAbortedCached, forgetJobAbort } from "./cancellation.js";
 import { detectScoreAnomalies } from "./lib/anomaly-detection.js";
+import { resolveDeadlines, assertDeadlineOrdering, describeDeadlines } from "./lib/deadlines.js";
 import { routeFailedBatch } from "./lib/batch-completion-route.js";
-import { startReconciler } from "./reconciler.js";
+import { startReconciler, stopReconciler } from "./reconciler.js";
 import { markBatchCompleteness } from "./lib/completeness-marker.js";
 import { detectStalledBatch } from "./lib/stalled-batch.js";
 import { STALLED_BATCH_REQUEUE } from "./lib/robustness-flags.js";
@@ -45,7 +46,7 @@ import { resolvePipelineTimeBudgetPolicy, resolveEffectiveBudget, evaluateTimeBu
 import { processorSlotBroker } from "./lib/processor.js";
 import { runWithDiagContext, setDiagStage, diagTags } from "./lib/diag-context.js";
 import { createAttemptLifecycle, revokeAttempt, ownershipFromContext, dispatchRevokedReason, startOwnershipWatch, raceWithWatchdog } from "./lib/lifecycle-fence.js";
-import { cancelTrace, maskToken, attachBullLockDiag, registerRedisForDiag } from "./lib/runtime-diag.js";
+import { cancelTrace, maskToken, attachBullLockDiag, detachBullLockDiag, registerRedisForDiag } from "./lib/runtime-diag.js";
 // WP08 — immutable replay / dependency-aware run manifest (additive telemetry).
 import { buildAndRecordRunManifest } from "./lib/run-manifest.js";
 // WP02/A1: additive research-state accounting. Pure derivation — never affects
@@ -94,7 +95,17 @@ const RESOURCE_POOLS = resolveResourcePools({ cfg: loadCapacityConfig() });
 const EFFECTIVE_CONCURRENCY = RESOURCE_POOLS.separated
   ? RESOURCE_POOLS.pools.analysis
   : RESOURCE_POOLS.sharedSlots;
-const JOB_TIMEOUT = parseInt(process.env.JOB_TIMEOUT_MS || "600000", 10); // 10 min default
+// P0.3 (timeout inversion): the per-job watchdog is DERIVED from the pipeline
+// deadline (+ margin) in deadlines.ts so it can never again be configured BELOW
+// the pipeline deadline (prod batch 2780: watchdog 55m < pipeline 75m → every
+// heavy job hard-killed before its partial-save could run). resolveDeadlines
+// clamps a too-low explicit JOB_TIMEOUT_MS UP (with a warning) and
+// assertDeadlineOrdering fails fast if the ordering is ever inverted.
+const DEADLINES = resolveDeadlines();
+for (const w of DEADLINES.warnings) console.error(`[deadlines] ${w}`);
+assertDeadlineOrdering(DEADLINES);
+console.log(`[deadlines] resolved: ${describeDeadlines(DEADLINES)}`);
+const JOB_TIMEOUT = DEADLINES.jobWatchdogMs; // = pipeline hard backstop + watchdog margin
 // Job-lifecycle F1: paired longer watchdog budget for a failed-company re-run
 // (rerunBoost). A re-run uses the boosted scoring token budget, so a company's
 // analysis can legitimately take longer — the watchdog must not guillotine it at
@@ -1998,6 +2009,11 @@ async function reconcileBatchSave(batchId: number, resultsData: any[], measureCo
 // ─── Worker Initialization ──────────────────────────────────────────────────
 
 let worker: Worker | null = null;
+// The IORedis connection handed to the Worker. BullMQ does NOT disconnect an
+// externally-supplied connection on worker.close(), so we keep a reference and
+// disconnect it in teardownWorker() — otherwise its socket leaks and keeps the
+// process alive under `node --test` (no --test-force-exit).
+let workerConnection: any = null;
 // Module-scoped so teardownWorker()/stopWorker() can reliably clear them no matter
 // which startWorker() invocation created them. Keeping them in closures (the old
 // design) meant a restart whose graceful close hung could never clear the previous
@@ -2028,6 +2044,16 @@ async function teardownWorker(): Promise<void> {
         new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
       ]);
     } catch { /* ignore close errors */ }
+    // Detach the diagnostic listeners we attached to this worker.
+    try { detachBullLockDiag(w); } catch { /* diagnostics only */ }
+  }
+  // BullMQ does not disconnect the externally-supplied connection on close(),
+  // so disconnect it ourselves to free its Redis socket.
+  if (workerConnection) {
+    try {
+      if (typeof workerConnection.disconnect === "function") workerConnection.disconnect();
+    } catch { /* ignore disconnect errors */ }
+    workerConnection = null;
   }
 }
 
@@ -2042,6 +2068,7 @@ export async function startWorker(workerId?: string): Promise<Worker> {
     await teardownWorker();
 
   const connection = getRedisConnection();
+  workerConnection = connection;
 
   worker = new Worker<QueueJobData>(
     QUEUE_NAME,
@@ -2311,6 +2338,10 @@ export function cancelBatch(batchId: number): void {
 }
 
 export async function stopWorker(): Promise<void> {
+  // startWorker() starts the reconciler; stop it here so a stopped worker leaves no
+  // background reconcile loop running (its interval + first-pass timer otherwise
+  // keep the event loop alive and can run a pass against closed resources).
+  stopReconciler();
   if (worker) {
     // teardownWorker() clears both module-scoped intervals AND force-closes the
     // worker (time-boxed), so a stuck in-flight job can never block shutdown.

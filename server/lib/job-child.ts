@@ -11,6 +11,12 @@ import { sendToParent, onDescendantGroup } from "./isolation-ipc.js";
 import { Worker } from "node:worker_threads";
 
 let cancelFlag = false;
+// Abort-flush flag (DISTINCT from cancelFlag): set from the parent's {t:"abort"}
+// message (or the `aborted` flag on init). The in-child pipeline's reconstructed
+// abortCheck reads this to flush partial scores instead of discarding. The parent
+// cannot send the real abortCheck function (serialization:"advanced" rejects
+// functions), so it forwards a flag and we rebuild the callback here.
+let abortFlag = false;
 let lc: ReturnType<typeof createAttemptLifecycle> | null = null;
 let started = false;
 registerBatchCancelSource(() => cancelFlag);
@@ -59,6 +65,7 @@ process.on("message", (m: any) => {
   if (!m || typeof m !== "object") return;
   if (m.t === "revoke") revokeAttempt(lc, m.reason || "revoked");
   else if (m.t === "cancel") cancelFlag = true;
+  else if (m.t === "abort") abortFlag = true;   // abort-flush: pipeline flushes partial scores
   else if (m.t === "warmup") { if (POOL_MODE) void warmup(); }     // pool: import pipeline once, then wait for jobs
   else if (m.t === "init") {
     if (POOL_MODE) { if (!busy) { busy = true; void runJob(m); } } // pool: run many jobs over this one child
@@ -73,17 +80,21 @@ function serializeError(e: any) {
 async function run(init: any): Promise<void> {
   const o = init.opts;
   if (init.cancelled) cancelFlag = true;
+  if (init.aborted) abortFlag = true;   // abort already requested before init reached us
   const L = init.lifecycle;
   lc = L ? createAttemptLifecycle({ jobId: L.jobId, batchId: L.batchId, attemptNumber: L.attemptNumber, deadlineAt: L.deadlineAt ? new Date(L.deadlineAt) : null, attemptToken: L.attemptToken }) : null;
   if (L?.revokedReason) revokeAttempt(lc, L.revokedReason);
   const batchFetchState = o.batchFetchState ?? { hostSlowFetches: new Map(), hostCircuitBroken: new Set() };
   const cancelCheck = () => cancelFlag || !!lc?.revoked;
+  // Reconstruct the abortCheck callback the parent could not serialise: abort-flush
+  // (partial scores) is DISTINCT from cancel and must NEVER be OR-ed into cancelCheck.
+  const abortCheck = () => abortFlag;
   const ctx: any = { batchId: o.batchId ?? null, jobId: L?.jobId ?? null, attemptId: init.attemptId, attemptNumber: L?.attemptNumber ?? null, companyId: init.companyId, frameworkId: init.frameworkId, stage: "pipeline", lifecycle: lc ?? undefined };
   const stageTimer = setInterval(() => sendToParent({ t: "stage", stage: ctx.stage }), 2000);
   try {
     const result = await runWithLlmContext({ workspaceId: o.workspaceId, batchId: o.batchId, companyId: init.companyId, frameworkId: init.frameworkId, callType: "scoring" },
       () => runWithDiagContext(ctx, async () => {
-        const full = { ...o, cancelCheck, batchFetchState };
+        const full = { ...o, cancelCheck, abortCheck, batchFetchState };
         const testModule = process.env.CIQ_CHILD_TEST_MODULE;
         if (testModule) {
           const mod = await import(testModule);
@@ -132,20 +143,24 @@ async function warmup(): Promise<void> {
 async function runJob(init: any): Promise<void> {
   // Reset per-job state (the child outlives each job).
   cancelFlag = false;
+  abortFlag = false;
   lc = null;
   const o = init.opts;
   if (init.cancelled) cancelFlag = true;
+  if (init.aborted) abortFlag = true;   // abort already requested before init reached us
   const L = init.lifecycle;
   lc = L ? createAttemptLifecycle({ jobId: L.jobId, batchId: L.batchId, attemptNumber: L.attemptNumber, deadlineAt: L.deadlineAt ? new Date(L.deadlineAt) : null, attemptToken: L.attemptToken }) : null;
   if (L?.revokedReason) revokeAttempt(lc, L.revokedReason);
   const batchFetchState = o.batchFetchState ?? { hostSlowFetches: new Map(), hostCircuitBroken: new Set() };
   const cancelCheck = () => cancelFlag || !!lc?.revoked;
+  // Reconstruct abortCheck (abort-flush, DISTINCT from cancel) the parent could not serialise.
+  const abortCheck = () => abortFlag;
   const ctx: any = { batchId: o.batchId ?? null, jobId: L?.jobId ?? null, attemptId: init.attemptId, attemptNumber: L?.attemptNumber ?? null, companyId: init.companyId, frameworkId: init.frameworkId, stage: "pipeline", lifecycle: lc ?? undefined };
   const stageTimer = setInterval(() => sendToParent({ t: "stage", stage: ctx.stage }), 2000);
   try {
     const result = await runWithLlmContext({ workspaceId: o.workspaceId, batchId: o.batchId, companyId: init.companyId, frameworkId: init.frameworkId, callType: "scoring" },
       () => runWithDiagContext(ctx, async () => {
-        const full = { ...o, cancelCheck, batchFetchState };
+        const full = { ...o, cancelCheck, abortCheck, batchFetchState };
         return runFn!(full, { lifecycle: lc, getDiagContext, isCancelled: cancelCheck });
       }));
     sendToParent({ t: "stage", stage: ctx.stage });

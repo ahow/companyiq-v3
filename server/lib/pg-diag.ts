@@ -183,6 +183,22 @@ export function registerPoolForDiagnostics(name: string, pool: Pool, max: number
   startActivitySampler();
 }
 
+/** Drop a pool from the diagnostics registry (call right before ending it so the
+ * sampler never queries a closed pool). Safe if the name was never registered. */
+export function unregisterPoolForDiagnostics(name: string): void {
+  pools.delete(name);
+}
+
+/** Stop the diagnostic samplers and clear the registry. The timers are already
+ * unref()'d (so they never block process exit on their own), but a clean teardown
+ * — e.g. an integration-test after() hook that must let the process exit without
+ * --test-force-exit — clears them explicitly. Safe to call repeatedly. */
+export function stopDiagnostics(): void {
+  if (poolSamplerTimer) { clearInterval(poolSamplerTimer); poolSamplerTimer = null; }
+  if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
+  pools.clear();
+}
+
 function samplePools(): void {
   const now = Date.now();
   for (const reg of pools.values()) {

@@ -35,6 +35,7 @@ import { ProviderScoringError } from "./credit-breaker.js";
 import { PG_PARENT_RESERVE } from "../db.js";
 import type { PermitKind } from "./isolation-ipc.js";
 import { resolvePipelineTimeBudgetPolicy, resolveEffectiveBudget } from "./pipeline-time-budget.js";
+import { resolveDeadlines } from "./deadlines.js";
 
 export function isolationEnabled(): boolean {
   return process.env.WORKER_ISOLATION_ENABLED === "true";
@@ -96,6 +97,63 @@ function applyChildNice(pid: number, nice: number): void {
   try { os.setPriority(pid, nice); } catch { /* not permitted */ }
 }
 
+/**
+ * Sanitise pipeline opts before they cross the IPC boundary to an isolated child.
+ *
+ * Children are forked with serialization:"advanced" (v8 structured clone), which
+ * THROWS synchronously on any function-valued field. opts legitimately carries
+ * live callbacks (cancelCheck, abortCheck, …) that mean nothing in the child and
+ * are reconstructed there from forwarded flags. Historically the init send hand-
+ * stripped only `cancelCheck`; when `abortCheck` was later added to opts the init
+ * message began throwing "could not be cloned", the throw was swallowed by the
+ * send wrapper, the child never received init, and every isolated job timed out
+ * at startup (the Fix-4 production incident). Stripping EVERY function field (not
+ * an allowlist) removes the whole class of bug and defends against future
+ * callbacks being added to opts.
+ *
+ * A shallow strip is not enough: structured clone walks the WHOLE graph, so a
+ * function nested one level down (e.g. opts.hooks.onProgress) still throws. This
+ * strips function fields at ANY depth. It recurses only into plain objects and
+ * arrays; structured-clone-safe exotics (Date, RegExp, Map, Set, typed arrays,
+ * ArrayBuffer, ...) are passed through untouched, because recursing into them as
+ * if they were plain objects would corrupt them. Cycles are broken defensively.
+ * The result is guaranteed to survive structuredClone() — see the unit test.
+ */
+export function stripFns<T extends object>(o: T): T {
+  return deepStripFns(o, new WeakSet()) as T;
+}
+
+function isPlainObjectOrArray(v: object): boolean {
+  if (Array.isArray(v)) return true;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function deepStripFns(v: any, seen: WeakSet<object>): any {
+  if (typeof v === "function") return undefined; // callers drop/zero the slot
+  if (v === null || typeof v !== "object") return v;
+  if (!isPlainObjectOrArray(v)) return v; // Date/Map/Set/... are clone-safe as-is
+  if (seen.has(v)) return undefined; // cycle: not clone-safe via our rebuild anyway
+  seen.add(v);
+  try {
+    if (Array.isArray(v)) {
+      // Preserve indices: a function element becomes `undefined` (clone-safe)
+      // rather than being removed. deepStripFns() already maps a function to
+      // undefined, so a plain map suffices.
+      return v.map((el) => deepStripFns(el, seen));
+    }
+    const out: any = {};
+    for (const k of Object.keys(v)) {
+      const val = (v as any)[k];
+      if (typeof val === "function") continue; // drop function fields at any depth
+      out[k] = deepStripFns(val, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(v);
+  }
+}
+
 /** Per-child DB budget: floor((PG_POOL_MAX − R) / WORKER_CONCURRENCY) (DESIGN §4). */
 export function childPgBudget(env: NodeJS.ProcessEnv = process.env): number {
   const total = parseInt(env.PG_POOL_MAX || "20", 10);
@@ -150,13 +208,20 @@ export const __startupGateTesting = {
  * the parent's guillotine is unchanged regardless of policy.
  */
 export function pipelineTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  const legacy = parseInt(env.PIPELINE_TIMEOUT_MS || "540000", 10);
+  // P0.3: the parent's hard kill timer is the pipeline HARD backstop from the single
+  // source of truth (deadlines.ts). When PIPELINE_TIMEOUT_MS is set it is echoed
+  // exactly (hard backstop == that value), so existing isolation tests are
+  // unchanged; when unset it derives the prod-sized 73-min default instead of the
+  // legacy 9-min one, matching the in-process pipeline. The child's OWN internal
+  // soft deadline (inside runAnalysisPipeline) still fires first and flushes partial
+  // scores before this parent kill.
+  const legacy = resolveDeadlines(env).pipelineHardTimeoutMs;
   if (resolvePipelineTimeBudgetPolicy() === "wallclock") return legacy;
   return resolveEffectiveBudget({ env, totalBudgetMs: legacy }).totalBudgetMs;
 }
 
 /** Why the parent terminated the child (null = it was never asked to stop). */
-export type KillReason = "pipeline_deadline" | "job_deadline" | "startup_timeout" | "cancel" | `revoke:${string}`;
+export type KillReason = "pipeline_deadline" | "job_deadline" | "startup_timeout" | "init_send_failed" | "cancel" | `revoke:${string}`;
 
 export type IsolatedOutcome = { resolve: PipelineResult } | { reject: Error };
 
@@ -192,6 +257,13 @@ export function classifyIsolatedOutcome(o: {
       // "died unexpectedly" class (retry-policy.ts), so the job is re-queued and,
       // once the startup admission gate has drained the herd, succeeds.
       return { reject: new Error(`Isolated job child startup timed out: pipeline module did not load before deadline (${exit})`) };
+    case "init_send_failed":
+      // The init message could not be delivered to the child (serialization threw
+      // — the Fix-4 "could not be cloned" class). Previously this was swallowed and
+      // the job waited out the full startup watchdog (120s) → job watchdog (55min).
+      // Fail IMMEDIATELY and RETRIABLE (reject = "died unexpectedly" class) so the
+      // job is re-queued at once instead of pinning a worker slot for the deadline.
+      return { reject: new Error(`Isolated job child init send failed: pipeline options could not be delivered to the child (${exit})`) };
     case null:
       return { reject: new Error(`Isolated job child exited unexpectedly (${exit})`) };
     default: // "cancel" | "revoke:*"
@@ -388,8 +460,30 @@ export async function runPipelineIsolated(opts: PipelineOptions): Promise<Pipeli
     let killReason: KillReason | null = null;
     let reported: IsolatedOutcome | null = null;
     const timers: Array<ReturnType<typeof setTimeout>> = [];
-    const send = (m: unknown) => { try { if (child.connected) child.send(m as any); } catch { /* closing */ } };
+    const send = (m: unknown, onFail?: (err: any) => void) => {
+      if (!child.connected) return; // child legitimately closing/exited — nothing to log
+      try { child.send(m as any); }
+      catch (err: any) {
+        // connected was true but send still failed — this is the Fix-4 class of
+        // bug (e.g. a non-cloneable field reaching serialization:"advanced"). It
+        // must be LOUD, never swallowed, or the child silently never gets the
+        // message (init) and wedges until a deadline kills it. Do not re-throw:
+        // a child closing between the connected check and send must not crash us.
+        console.error(`[WORKER-ISOLATION] child.send failed (connected=true) for msg t=${(m as any)?.t}: ${err?.message || err}`);
+        if (onFail) { try { onFail(err); } catch { /* onFail must never throw */ } }
+      }
+    };
     const killNow = () => signalGroups(groups, "SIGKILL");
+    // Init send is the ONE message whose failure must not be merely logged: if the
+    // child never receives init it sits idle until the startup watchdog (120s) then
+    // the job watchdog (~55min) kills it. On an init send failure, terminate the
+    // child NOW and let the exit handler settle the job as a retriable failure.
+    const failInitSend = (err: any) => {
+      if (settled || killReason || reported) return; // already terminal
+      killReason = "init_send_failed";
+      console.error(`[WORKER-ISOLATION] isolated child pid=${child.pid} init send failed (${err?.message || err}) → killing + failing job immediately (retriable), not waiting for the startup watchdog`);
+      killNow(); // SIGKILL groups → child exit → settle() → classify → retriable reject
+    };
 
     // Cooperative stop (cancel / revoke): child gets graceMs to return, then
     // SIGTERM → +5 s SIGKILL to every group.
@@ -437,8 +531,14 @@ export async function runPipelineIsolated(opts: PipelineOptions): Promise<Pipeli
       killNow();
     }, startupMs));
     let cancelSent = false;
+    let abortSent = false;
     const cancelPoll = setInterval(() => {
       if (!cancelSent && opts.cancelCheck?.()) { cancelSent = true; send({ t: "cancel" }); armKill("cancel"); }
+      // Abort-flush (DISTINCT from cancel): forward the per-job abort to the child
+      // exactly as cancel is forwarded, but do NOT arm a kill — abort must let the
+      // in-child pipeline finish flushing partial scores (analysisStatus 'partial')
+      // rather than being SIGKILLed. The child reconstructs abortCheck from this.
+      if (!abortSent && opts.abortCheck?.()) { abortSent = true; send({ t: "abort" }); }
     }, 500);
 
     const releaseGrant = (g: Grant) => { if (g.kind === "llm") llmSlotBroker.release(); else processorSlotBroker[g.kind].release(); };
@@ -496,8 +596,11 @@ export async function runPipelineIsolated(opts: PipelineOptions): Promise<Pipeli
       if (!m || typeof m !== "object") return;
       switch (m.t) {
         case "ready":
-          send({ t: "init", opts: { ...opts, cancelCheck: undefined }, lifecycle: lc ? { jobId: lc.jobId, batchId: lc.batchId, attemptNumber: lc.attemptNumber, deadlineAt: lc.deadlineAt, attemptToken: lc.attemptToken ?? null, revokedReason: lc.revoked ? lc.revokedReason : null } : null,
-            attemptId: ctx?.attemptId ?? opts.attemptId ?? null, companyId: ctx?.companyId ?? (opts.company as any)?.id ?? null, frameworkId: ctx?.frameworkId ?? (opts.framework as any)?.id ?? null, cancelled: cancelSent });
+          // stripFns removes EVERY function field (cancelCheck, abortCheck, …) so
+          // the structured-clone send cannot throw; the child reconstructs these
+          // callbacks from forwarded flags (cancelled/aborted + {t:cancel|abort}).
+          send({ t: "init", opts: stripFns(opts), lifecycle: lc ? { jobId: lc.jobId, batchId: lc.batchId, attemptNumber: lc.attemptNumber, deadlineAt: lc.deadlineAt, attemptToken: lc.attemptToken ?? null, revokedReason: lc.revoked ? lc.revokedReason : null } : null,
+            attemptId: ctx?.attemptId ?? opts.attemptId ?? null, companyId: ctx?.companyId ?? (opts.company as any)?.id ?? null, frameworkId: ctx?.frameworkId ?? (opts.framework as any)?.id ?? null, cancelled: cancelSent, aborted: abortSent }, failInitSend);
           break;
         case "acquire": {
           const kind = m.kind as PermitKind;
@@ -682,6 +785,7 @@ interface JobSession {
   timers: Array<ReturnType<typeof setTimeout>>;
   cancelPoll: ReturnType<typeof setInterval> | null;
   cancelSent: boolean;
+  abortSent: boolean;
   onRevoke: (() => void) | null;
   graceMs: number;
   exitGraceMs: number;
@@ -698,8 +802,30 @@ let poolDesiredSize = 0;
 let poolColdStartFailures = 0;    // consecutive never-warmed deaths (circuit breaker)
 let poolEpoch = 0;                // bumped by shutdownPool; deferred spawns from an older epoch abort
 
-function pcSend(pc: PooledChild, m: unknown): void {
-  try { if (pc.child.connected) pc.child.send(m as any); } catch { /* closing */ }
+// Returns true if the message was handed to the child, false only on a real send
+// error (connected=true but send threw — the Fix-4 class). A not-connected child
+// (already closing) returns true: the exit handler settles/respawns it normally.
+function pcSend(pc: PooledChild, m: unknown): boolean {
+  if (!pc.child.connected) return true; // child legitimately closing/exited — nothing to log
+  try { pc.child.send(m as any); return true; }
+  catch (err: any) {
+    // connected was true but send failed — Fix-4 class of bug (non-cloneable field
+    // reaching serialization:"advanced"). Must be loud, never swallowed, or the
+    // pooled child never gets the message (init) and wedges until the watchdog
+    // kills it. Do not re-throw: a child closing mid-send must not crash the parent.
+    console.error(`[WORKER-ISOLATION] pcSend failed (connected=true) for msg t=${(m as any)?.t}: ${err?.message || err}`);
+    return false;
+  }
+}
+
+/** Pool twin of failInitSend: an init that cannot be delivered must fail the job
+ * NOW (SIGKILL → exit → settleSession → retriable reject), never wait out the
+ * startup/job watchdog. Modelled on onDeadlinePool. */
+function failInitSendPool(pc: PooledChild, session: JobSession): void {
+  if (session.settled || session.killReason || session.reported) return;
+  session.killReason = "init_send_failed";
+  console.error(`[WORKER-ISOLATION] pooled child pid=${pc.ownPid} init send failed → killing + failing job immediately (retriable), not waiting for the watchdog`);
+  signalGroups(pc.groups, "SIGKILL");
 }
 function removeFromPool(pc: PooledChild): void {
   const i = pool.indexOf(pc);
@@ -881,7 +1007,7 @@ function dispatchJob(pc: PooledChild, w: JobWaiter): void {
     opts, ctx, lc, resolve: w.resolve, reject: w.reject,
     grants: new Map(), outstandingLeases: new Map(),
     killReason: null, reported: null, settled: false, lastStage: "pipeline",
-    pipelineStart: Date.now(), timers: [], cancelPoll: null, cancelSent: false, onRevoke: null,
+    pipelineStart: Date.now(), timers: [], cancelPoll: null, cancelSent: false, abortSent: false, onRevoke: null,
     graceMs, exitGraceMs, reapWindowMs, pipelineMs,
   };
   pc.session = session;
@@ -893,13 +1019,21 @@ function dispatchJob(pc: PooledChild, w: JobWaiter): void {
   if (lc) { if (lc.abort.signal.aborted) onRevoke(); else lc.abort.signal.addEventListener("abort", onRevoke, { once: true }); }
   session.cancelPoll = setInterval(() => {
     if (!session.cancelSent && opts.cancelCheck?.()) { session.cancelSent = true; pcSend(pc, { t: "cancel" }); armKillPool(pc, session, "cancel"); }
+    // Abort-flush (DISTINCT from cancel): forward the per-job abort to the child as
+    // cancel is forwarded, but do NOT arm a kill — abort must let the in-child
+    // pipeline flush partial scores (analysisStatus 'partial'). Child rebuilds abortCheck.
+    if (!session.abortSent && opts.abortCheck?.()) { session.abortSent = true; pcSend(pc, { t: "abort" }); }
   }, 500);
-  pcSend(pc, { t: "init", opts: { ...opts, cancelCheck: undefined },
+  // stripFns removes EVERY function field (cancelCheck, abortCheck, …) so the
+  // structured-clone send cannot throw; the child reconstructs these callbacks
+  // from the forwarded flags (cancelled/aborted + {t:cancel|abort}).
+  const initSent = pcSend(pc, { t: "init", opts: stripFns(opts),
     lifecycle: lc ? { jobId: lc.jobId, batchId: lc.batchId, attemptNumber: lc.attemptNumber, deadlineAt: lc.deadlineAt, attemptToken: lc.attemptToken ?? null, revokedReason: lc.revoked ? lc.revokedReason : null } : null,
     attemptId: ctx?.attemptId ?? opts.attemptId ?? null,
     companyId: ctx?.companyId ?? (opts.company as any)?.id ?? null,
     frameworkId: ctx?.frameworkId ?? (opts.framework as any)?.id ?? null,
-    cancelled: session.cancelSent });
+    cancelled: session.cancelSent, aborted: session.abortSent });
+  if (!initSent) failInitSendPool(pc, session);
 }
 
 /** Hard deadline for a pooled job: revoke + SIGKILL the child's groups. The exit

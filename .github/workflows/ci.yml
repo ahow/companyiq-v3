@@ -1,0 +1,123 @@
+name: CI
+
+# P0.1 — CI gate for the auto-deploying `main` branch.
+#
+# Runs on every pull request, and on direct pushes to any branch EXCEPT main
+# (main auto-deploys to production on Railway; we gate it via branch protection
+# requiring the "ci" check on PRs, not by running deploy-blocking jobs on main
+# itself). See ci/README.md for the branch-protection step the user must enable.
+#
+# Every command here mirrors one validated locally so the workflow faithfully
+# reproduces the local checks:
+#   - tsc baseline gate   ->  ci/check-tsc-baseline.sh
+#   - non-quarantined tests -> ci/run-tests.sh  (node --import tsx --test)
+#   - secret scan          ->  gitleaks detect (+ ci/check-no-hardcoded-keys.py)
+
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - main
+      - preview-parked
+
+# No paid provider calls anywhere: mock-provider mode is forced via env below.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      # Force the env-selected mock provider so NO test makes a paid LLM/search call.
+      AI_PROVIDER_MODE: mock
+      MOCK_PROVIDERS: "1"
+      LLM_MOCK: "1"
+      # Service-container connection strings (see `services:` below).
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/ciqtest
+      REDIS_URL: redis://localhost:6379
+      NODE_ENV: test
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ciqtest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history so gitleaks can scan commits as well as the tree.
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install extraction system deps (weasyprint + OCR/PDF tools)
+        # extraction-fidelity.test.ts (EX01-EX07) builds real fixture PDFs by
+        # shelling out to `weasyprint`, and exercises OCR/PDF extraction via
+        # `tesseract` and the poppler tools (`pdftotext`/`pdftoppm`/`pdfinfo`).
+        # Without these the EX tests SKIP GRACEFULLY (never fail); installing
+        # them here makes those tests genuinely RUN in CI. ImageMagick provides
+        # `convert` for the scanned-page fixtures; fonts-dejavu-core supplies the
+        # DejaVu-Sans font those fixtures request (a bare ImageMagick ships none,
+        # so EX02/EX07 would otherwise fail with "unable to read font").
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            weasyprint \
+            tesseract-ocr \
+            poppler-utils \
+            imagemagick \
+            fonts-dejavu-core
+
+      - name: Push DB schema to the Postgres service
+        run: npx drizzle-kit push --force
+
+      - name: tsc diagnostic baseline gate
+        run: bash ci/check-tsc-baseline.sh
+
+      - name: Run non-quarantined test suite
+        run: bash ci/run-tests.sh
+
+      - name: Guard against hardcoded API keys in ai-providers.ts
+        run: python3 ci/check-no-hardcoded-keys.py
+
+      - name: gitleaks secret scan (ItemC - pinned version + blocking commit-range)
+        # Delegates to ci/gitleaks-scan.sh, which pins the gitleaks version (so the
+        # scoped [[allowlists]] in .gitleaks.toml behave identically here and locally)
+        # and runs THREE passes:
+        #   1. working tree              (blocking)
+        #   2. commit range origin/main..HEAD (blocking) - secrets introduced by this
+        #      branch's commits fail the build, even if later removed from the tree.
+        #   3. full history              (non-blocking) - pre-existing backlog, a manual
+        #      purge decision (see ci/p0.2-provider-usage.md). The script does not fail
+        #      the build on pass 3.
+        run: bash ci/gitleaks-scan.sh

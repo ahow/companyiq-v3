@@ -99,6 +99,7 @@ const RESURRECT_BATCH_LIMIT = parseInt(process.env.RESURRECT_BATCH_LIMIT || "50"
 
 let running = false;
 let timer: NodeJS.Timeout | null = null;
+let firstPassTimer: NodeJS.Timeout | null = null;
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -690,9 +691,13 @@ export function startReconciler(): void {
   // First pass after a short delay so the worker finishes booting. The advisory
   // lock ensures only one replica actually executes even if all fire at once.
   timer = setInterval(() => { void tick(); }, RECONCILE_INTERVAL_MS);
-  setTimeout(() => { void tick(); }, 30_000);
+  firstPassTimer = setTimeout(() => { firstPassTimer = null; void tick(); }, 30_000);
 }
 
 export function stopReconciler(): void {
   if (timer) { clearInterval(timer); timer = null; }
+  // The 30s first-pass timer was previously left pending: it kept the event loop
+  // alive and, if it fired after resources were closed, ran a pass against an
+  // ended pool. Clear it too so stopReconciler() fully stops the reconciler.
+  if (firstPassTimer) { clearTimeout(firstPassTimer); firstPassTimer = null; }
 }
