@@ -13,7 +13,12 @@ import { z1WithinDocReweightEnabled, z1ThematicBoost, z1BoilerplatePenalty,
   reportingPeriodWebpageFetchdateFallbackEnabled,
   retrievalDeterministicRankEnabled, stablePassageTiebreak,
   chunkingDeterministicEnabled, compareDocsForStableChunking,
-  extractionOverlapInstrumentEnabled } from "./scoring-fix-flags.js";
+  extractionOverlapInstrumentEnabled,
+  // RETRIEVAL_PRIMARY_DISCLOSURE profile group (default OFF)
+  rpdJunkFilterEnabled, rpdForceIncludeEnabled, rpdForceIncludePerMeasureCap,
+  rpdForceIncludeChunksPerDoc, rpdRecencyPreferEnabled } from "./scoring-fix-flags.js";
+import { isJunkDoc as rpdIsJunkDoc, isPrimaryDisclosureTier as rpdIsPrimaryDisclosureTier,
+  supersededEditionDocIndexes as rpdSupersededEditionDocIndexes } from "../../shared/retrieval-primary-disclosure.js";
 import { evidenceWithinReportingPeriod, documentInEntityScope,
   type ReportingPeriod, type EntityScopeContext } from "./framework-rules.js";
 import { QuoteLedger, passagesAreAdjacent, type PassageSpan } from "./retrieval-funnel.js";
@@ -153,7 +158,7 @@ export interface ChunkSanityResult {
   rejected: Array<{
     docUrl: string | null;
     docTitle: string | null;
-    reason: "vintage" | "weak-entity" | "no-entity";
+    reason: "vintage" | "weak-entity" | "no-entity" | "junk";
     detail: string;   // human-readable, for diagnostics
     chunkCount: number; // how many chunks from this doc were dropped
   }>;
@@ -257,6 +262,25 @@ export function applyChunkSanityGate(
       : null;
     const year = extractDocYear(g.docUrl, g.docTitle, currentYear);
     const age = year !== null ? currentYear - year : null;
+
+    // B1 defensive junk check (RETRIEVAL_PRIMARY_DISCLOSURE, default OFF). The
+    // primary junk filter runs upstream in summarizeDocumentsCompute before the
+    // BM25 pool is built; this is a belt-and-braces drop so a nav/search/sitemap/
+    // ToU/topic-probe/link-farm document that reaches the gate (e.g. via a path
+    // that bypasses the upstream filter) is never scored. Flag OFF → skipped →
+    // byte-identical behaviour.
+    if (rpdJunkFilterEnabled() && rpdIsJunkDoc(g.docUrl, g.docTitle)) {
+      rejected.push({
+        docUrl: g.docUrl,
+        docTitle: g.docTitle,
+        reason: "junk",
+        detail: "deterministic junk (nav/search/sitemap/terms/topic-probe/link-farm)",
+        chunkCount: g.chunks.length,
+      });
+      // Not added to rejectedGroups: a junk page must never be resurrected by the
+      // fail-open least-bad safety net below.
+      continue;
+    }
 
     // Decision priority: entity mismatch dominates, then vintage, then soft flags.
     if (entityScore !== null && entityScore < 20) {
@@ -2351,6 +2375,95 @@ export function buildEvidencePackForMeasure(opts: {
     }
     // Verbose per-measure diag removed after I60c validation — was too noisy in
     // worker logs. Aggregate diag remains in the passageDiagnostics sidecar.
+  }
+
+  // Step 0.6 (B2(b) — RETRIEVAL_PRIMARY_DISCLOSURE, default OFF) — PRIMARY-
+  // DISCLOSURE FORCE-INCLUDE RESERVE. Analogous to the SEC Item-1A Step-0 reserve
+  // and the I60 topic-primary reserve above, but keyed on the PRIMARY-DISCLOSURE
+  // TIER (annual report / URD / registration document / 10-K/20-F/40-F /
+  // sustainability-TCFD-ESRS-CSRD / regulatory filing — shared/retrieval-primary-
+  // disclosure.ts isPrimaryDisclosureTier). This guarantees a fw26/fw21 primary
+  // disclosure the same handful of per-measure slots an SEC 10-K gets today, so
+  // once Option 1 makes the full document chunkable (e.g. MICHELIN's URD TCFD
+  // chapter at ~42% depth) its chunks reach the pack regardless of BM25 rank
+  // against a keyword-dense marketing microsite. Slots are re-allocated INSIDE the
+  // existing EVIDENCE_TOP_K / EVIDENCE_MAX_CHARS budget (token-flat). Flag OFF →
+  // this whole block is skipped → byte-identical.
+  if (rpdForceIncludeEnabled()) {
+    // Primary-disclosure docs present in this measure's chunk set.
+    const docMeta = new Map<number, { url?: string; title?: string }>();
+    const primaryDisclosureDocIndexes = new Set<number>();
+    for (const c of chunks) {
+      if (!docMeta.has(c.docIndex)) docMeta.set(c.docIndex, { url: c.docUrl, title: c.docTitle });
+      if (rpdIsPrimaryDisclosureTier(c.docUrl, c.docTitle)) primaryDisclosureDocIndexes.add(c.docIndex);
+    }
+    // B5 in-corpus recency (default OFF, part of the same group): when ≥2 editions
+    // of the same disclosure family are in corpus, drop the SUPERSEDED (strictly
+    // older dated) editions from the reserve so the latest is preferred. Never
+    // removes the only copy, and an undated edition is never superseded.
+    let reserveDocIndexes = primaryDisclosureDocIndexes;
+    if (rpdRecencyPreferEnabled() && primaryDisclosureDocIndexes.size > 1) {
+      const docs = [...primaryDisclosureDocIndexes].map((di) => ({
+        docIndex: di,
+        url: docMeta.get(di)?.url,
+        title: docMeta.get(di)?.title,
+      }));
+      const superseded = rpdSupersededEditionDocIndexes(docs);
+      if (superseded.size > 0) {
+        reserveDocIndexes = new Set([...primaryDisclosureDocIndexes].filter((di) => !superseded.has(di)));
+      }
+    }
+
+    if (reserveDocIndexes.size > 0) {
+      const PD_PER_MEASURE_CAP = rpdForceIncludePerMeasureCap();
+      const PD_CHUNKS_PER_DOC = rpdForceIncludeChunksPerDoc();
+      // Group reservable chunks by doc; within each doc sort by BM25 score DESC
+      // (deterministic tiebreak by seqInDoc ASC) and keep the top-N.
+      type PDReserved = { idx: number; docIndex: number; score: number; text: string };
+      const byDoc = new Map<number, PDReserved[]>();
+      for (const item of scored) {
+        if (!reserveDocIndexes.has(item.docIndex)) continue;
+        const arr = byDoc.get(item.docIndex) || [];
+        arr.push({ idx: item.idx, docIndex: item.docIndex, score: item.score, text: item.text });
+        byDoc.set(item.docIndex, arr);
+      }
+      const perDocSorted: PDReserved[][] = [];
+      for (const [, list] of byDoc) {
+        list.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          return (chunks[a.idx].seqInDoc ?? a.idx) - (chunks[b.idx].seqInDoc ?? b.idx);
+        });
+        perDocSorted.push(list.slice(0, PD_CHUNKS_PER_DOC));
+      }
+      // Deterministic round-robin across docs (docIndex ASC) so one doc cannot
+      // monopolise the reserve.
+      perDocSorted.sort((a, b) => (a[0]?.docIndex ?? 0) - (b[0]?.docIndex ?? 0));
+      const reservePool: PDReserved[] = [];
+      const maxPerDocLen = Math.max(0, ...perDocSorted.map((l) => l.length));
+      for (let col = 0; col < maxPerDocLen; col++) {
+        for (const list of perDocSorted) {
+          if (col < list.length) reservePool.push(list[col]);
+        }
+      }
+      let pdReserved = 0;
+      for (const r of reservePool) {
+        if (pdReserved >= PD_PER_MEASURE_CAP) break;
+        if (selected.length >= topK) break;
+        if (evidenceLen + r.text.length > totalBudget) continue;
+        const existing = scored.find((s) => s.idx === r.idx);
+        if (!existing) continue;
+        if (selected.includes(existing)) continue;
+        const used = perDocCount.get(r.docIndex) || 0;
+        if (used >= capForDoc(r.docIndex) + 1) continue; // primary-aware cap (+1 reserve relaxation)
+        selected.push(existing);
+        perDocCount.set(r.docIndex, used + 1);
+        evidenceLen += r.text.length + 2;
+        pdReserved++;
+      }
+      if (pdReserved > 0) {
+        console.log(`[primary-disclosure-reserve] ${measure.measureId}: force-included ${pdReserved} chunk(s) from ${reserveDocIndexes.size} primary-disclosure doc(s)`);
+      }
+    }
   }
 
   // Step 1 — Topic floor: guarantee a few of the most topic-dense chunks are in

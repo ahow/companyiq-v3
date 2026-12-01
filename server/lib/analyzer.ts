@@ -79,7 +79,13 @@ import {
   relatedListedGateEnabled,
   decideRelatedListedExclusion,
   verdictStabilityEnabled,
+  // RETRIEVAL_PRIMARY_DISCLOSURE profile group (default OFF)
+  rpdRemoveTruncationEnabled,
+  rpdJunkFilterEnabled,
+  rpdPassageCharCeilingEnabled,
+  rpdPerCompanyPassageCharCeiling,
 } from "./scoring-fix-flags.js";
+import { junkKind as rpdJunkKind } from "../../shared/retrieval-primary-disclosure.js";
 import { evaluateApplicability, evaluateCoverage, type ReportingPeriod, type EntityScopeContext } from "./framework-rules.js";
 import { requiredSourceTypesBlocking } from "./retrieval-funnel.js";
 import { recordVerdictOverride } from "./verdict-override.js";
@@ -1794,6 +1800,38 @@ async function summarizeDocumentsCompute(opts: {
     return a.idx - b.idx;
   });
 
+  // B1 (RETRIEVAL_PRIMARY_DISCLOSURE, default OFF) — deterministic junk filter.
+  // Drop navigation/index pages, site-search result pages, sitemap entries,
+  // Terms-of-Use / cookie / legal boilerplate, "topic-probe" synthetic URLs and
+  // link-farm pages BEFORE the class-cap assembly + BM25 pool are built, so they
+  // neither compete with the primary disclosure for chunks nor consume corpus
+  // budget. Deterministic by URL/title/structure (shared/retrieval-primary-
+  // disclosure.ts, a mirror of retr.py junk_kind()). A genuine downloadable file
+  // (pdf/docx/xlsx/...) is never treated as junk. When the flag is OFF,
+  // workingEntries IS docEntries (same reference) → assembly is byte-identical.
+  let workingEntries = docEntries;
+  if (rpdJunkFilterEnabled()) {
+    const droppedJunk: Array<{ url: string; kind: string }> = [];
+    workingEntries = docEntries.filter((e) => {
+      const kind = rpdJunkKind(e.url, documentTitles?.[e.idx] || "");
+      if (kind) {
+        droppedJunk.push({ url: e.url, kind });
+        return false;
+      }
+      return true;
+    });
+    if (droppedJunk.length > 0) {
+      const bySummary = droppedJunk.reduce((acc: Record<string, number>, d) => {
+        acc[d.kind] = (acc[d.kind] || 0) + 1;
+        return acc;
+      }, {});
+      console.log(
+        `[${companyName}] B1 junk filter: dropped ${droppedJunk.length}/${docEntries.length} docs before pool build ` +
+          `(${JSON.stringify(bySummary)})`,
+      );
+    }
+  }
+
   console.log(`[${companyName}] Document priority ordering (top 5):`);
   for (const d of docEntries.slice(0, 5)) {
     console.log(`  [${d.cls}] score=${d.score} ${d.url.slice(0, 60)}`);
@@ -1822,8 +1860,25 @@ async function summarizeDocumentsCompute(opts: {
   // exactly. No loop, no extra fetch: this only changes how much of already-fetched
   // text is kept.
   const NO_TRUNCATE = Number.MAX_SAFE_INTEGER;
+  // Option 1 (RETRIEVAL_PRIMARY_DISCLOSURE, default OFF) — remove the pre-chunking
+  // truncation for the PRIMARY-DISCLOSURE tier only. This is the decisive fix for
+  // Hyp 2 (retrieval_fix_scope.md Part A): the per-class caps keep only each
+  // document's FIRST N characters, so e.g. MICHELIN's URD TCFD / climate-scenario /
+  // adaptation sections at ~42–45% depth are deleted before chunking and contribute
+  // 0 chunks to every measure. When the flag is on, the authoritative disclosure
+  // classes (regulatory / proxy / topic-primary) get NO_TRUNCATE so their full body
+  // is ELIGIBLE for chunking + BM25 selection; `other` keeps its 120k cap so a long
+  // marketing/ESG microsite still cannot crowd out the filings. The downstream 560k
+  // BM25 pool and the per-measure EVIDENCE_TOP_K / EVIDENCE_MAX_CHARS budget still
+  // bound what reaches the scorer (ranked retrieval, not a silent pre-grade drop),
+  // so the fed-pack size — the decisive LLM cost driver — does not change.
+  // Reuses/generalises the existing EXTRACTION_RETRY_FALLBACK NO_TRUNCATE path.
+  // Flag OFF → today's caps EXACTLY (byte-identical). EXTRACTION_RETRY_FALLBACK
+  // still wins (all NO_TRUNCATE) when it is on, preserving its current semantics.
   const CAP_BY_CLASS: Record<DocClass, number> = extractionRetryFallback()
     ? { regulatory: NO_TRUNCATE, proxy: NO_TRUNCATE, "topic-primary": NO_TRUNCATE, other: NO_TRUNCATE }
+    : rpdRemoveTruncationEnabled()
+    ? { regulatory: NO_TRUNCATE, proxy: NO_TRUNCATE, "topic-primary": NO_TRUNCATE, other: 120000 }
     : {
         regulatory: 480000,
         proxy: 360000,
@@ -1843,25 +1898,77 @@ async function summarizeDocumentsCompute(opts: {
   // Reserving more high-precision documents just changes which ones get full-cap
   // allocation vs which ones get second-pass class-cap fill.
   const HIGH_PRECISION_THRESHOLD = 3;
-  const highPrecisionEntries = docEntries.filter(e => e.precision >= HIGH_PRECISION_THRESHOLD);
+  // B1: assemble from workingEntries (junk-filtered when the flag is on; otherwise
+  // the identical docEntries reference → byte-identical).
+  const highPrecisionEntries = workingEntries.filter(e => e.precision >= HIGH_PRECISION_THRESHOLD);
 
-  let combined = "";
-  const includedIndexes = new Set<number>();
+  // Build the per-document parts in the existing two-pass order. A "part" is the
+  // exact string the original code appended (`header + entry.text.slice(0, cap)`),
+  // so joining them with "" reproduces the previous `combined` byte-for-byte.
+  interface AssembledPart { idx: number; cls: DocClass; part: string }
+  const assembled: AssembledPart[] = [];
+  const assembledSeen = new Set<number>();
   // First pass: include ALL high-precision documents at their full class-cap,
   // in the existing (class-score DESC, precision DESC, idx ASC) sort order.
   for (const entry of highPrecisionEntries) {
     const cap = CAP_BY_CLASS[entry.cls];
     const docTitle = documentTitles?.[entry.idx] || entry.url;
-    combined += `\n\n--- DOCUMENT: ${docTitle} [${entry.url}] ---\n\n` + entry.text.slice(0, cap);
-    includedIndexes.add(entry.idx);
+    assembled.push({ idx: entry.idx, cls: entry.cls, part: `\n\n--- DOCUMENT: ${docTitle} [${entry.url}] ---\n\n` + entry.text.slice(0, cap) });
+    assembledSeen.add(entry.idx);
   }
   // Second pass: remaining documents in sort order.
-  for (const entry of docEntries) {
-    if (includedIndexes.has(entry.idx)) continue;
+  for (const entry of workingEntries) {
+    if (assembledSeen.has(entry.idx)) continue;
     const cap = CAP_BY_CLASS[entry.cls];
     const docTitle = documentTitles?.[entry.idx] || entry.url;
-    combined += `\n\n--- DOCUMENT: ${docTitle} [${entry.url}] ---\n\n` + entry.text.slice(0, cap);
-    includedIndexes.add(entry.idx);
+    assembled.push({ idx: entry.idx, cls: entry.cls, part: `\n\n--- DOCUMENT: ${docTitle} [${entry.url}] ---\n\n` + entry.text.slice(0, cap) });
+    assembledSeen.add(entry.idx);
+  }
+
+  // Per-company total-passage-character ceiling (RETRIEVAL_PRIMARY_DISCLOSURE,
+  // default OFF). A guard rail for the memory/CPU cost of removing truncation
+  // (Option 1): once the primary disclosures are chunked in full the corpus can
+  // grow 2–3×, so when the assembled total exceeds the ceiling we SPILL the
+  // LOWEST-tier docs first — only `other`-class docs are ever spilled; a primary
+  // disclosure (regulatory / proxy / topic-primary) is NEVER spilled — and log a
+  // structured warning on EVERY hit. Flag OFF → keptAssembled IS assembled →
+  // byte-identical.
+  let keptAssembled = assembled;
+  if (rpdPassageCharCeilingEnabled()) {
+    const ceiling = rpdPerCompanyPassageCharCeiling();
+    const charsAttempted = assembled.reduce((s, a) => s + a.part.length, 0);
+    if (ceiling > 0 && charsAttempted > ceiling) {
+      let total = charsAttempted;
+      const spilledIdx = new Set<number>();
+      const spilledDocs: number[] = [];
+      // Remove the lowest-priority spillable docs first (latest in sort order).
+      for (let i = assembled.length - 1; i >= 0 && total > ceiling; i--) {
+        const a = assembled[i];
+        if (a.cls !== "other") continue; // never spill a primary disclosure
+        spilledIdx.add(a.idx);
+        spilledDocs.push(a.idx);
+        total -= a.part.length;
+      }
+      if (spilledDocs.length > 0) {
+        keptAssembled = assembled.filter((a) => !spilledIdx.has(a.idx));
+      }
+      // Structured warning on every hit (even if nothing could be spilled because
+      // only primary disclosures remain — surfaces the pathological case loudly).
+      console.warn(
+        `[RETRIEVAL_PRIMARY_DISCLOSURE char-ceiling] ` +
+          `companyId=${companyId} company=${JSON.stringify(companyName)} ` +
+          `charsAttempted=${charsAttempted} ceiling=${ceiling} ` +
+          `docsSpilled=${spilledDocs.length} charsAfter=${total} ` +
+          `spilledDocIndexes=${JSON.stringify(spilledDocs)}`,
+      );
+    }
+  }
+
+  let combined = "";
+  const includedIndexes = new Set<number>();
+  for (const a of keptAssembled) {
+    combined += a.part;
+    includedIndexes.add(a.idx);
   }
 
   // 37-B.3: emit warning when the assembled corpus fires zero dataPattern hits.
@@ -1880,7 +1987,7 @@ async function summarizeDocumentsCompute(opts: {
   // classified by either the URL/title token match (framework.requiredDocTypes)
   // OR the content-based promotion (framework.dataPatterns ≥ threshold). Both
   // are framework-authored data — no topic/company literals in code.
-  const topicPrimaryDocUrls = docEntries
+  const topicPrimaryDocUrls = workingEntries
     .filter((e) => e.cls === "topic-primary" && !!e.url)
     .map((e) => e.url);
   console.log(`[${companyName}] topic-primary docs: ${topicPrimaryDocUrls.length} URLs (fed to per-measure retrieval)`);
