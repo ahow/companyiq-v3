@@ -37,6 +37,7 @@ import { rc1EmbeddingContentCheckEnabled, rc1ChecklistContentFetchChars, p1Corpu
 // Read-only retrieval confidence flags (own-document discovery/starvation signals).
 // Single source of truth shared with the per-company UI so both compute identically.
 import { computeRetrievalConfidenceFlags, RETRIEVAL_CONFIDENCE_CSV_HEADERS } from "../../shared/retrieval-confidence.js";
+import { companyRegistrableDomain } from "../lib/domain.js"; // PSL-aware registrable domain injected into the dep-free shared confidence helper
 // BUG 6 helper: reused to decide whether a measure carries first-party (non
 // third-party-host) evidence when deriving the BUG 2 insufficient-evidence label.
 import { isThirdPartyHost } from "../lib/eligibility-flags.js";
@@ -319,6 +320,7 @@ apiRouter.get("/companies/:id", async (req: Request, res: Response) => {
         .map((lr) => ({ url: String(lr.url), lengthChars: Number(lr.len) || 0 }));
       retrievalConfidence = computeRetrievalConfidenceFlags({
         companyDomain: (company as any).domain ?? null,
+        companyRegistrableDomain: companyRegistrableDomain((company as any).domain),
         documents: corpusDocs,
         measureScores: scores,
         // Manifest fallback so OLDER results that predate the diag sidecar — e.g. the
@@ -2813,6 +2815,7 @@ apiRouter.get("/results/:id/csv", async (req: Request, res: Response) => {
         const cid = Number(r.companyId);
         const flags = computeRetrievalConfidenceFlags({
           companyDomain: companyDomainById.get(cid) ?? null,
+          companyRegistrableDomain: companyRegistrableDomain(companyDomainById.get(cid) ?? null),
           documents: corpusDocsByCompany.get(cid) ?? [],
           measureScores: r.measureScores || [],
           // Manifest fallback (detail_gz fields already on the snapshot row) so OLDER
