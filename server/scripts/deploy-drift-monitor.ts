@@ -1,67 +1,51 @@
 /**
- * Scheduled deploy-drift monitor (runner).
+ * Scheduled deploy-drift monitor (runner) — GITHUB_TOKEN-only, public-repo safe.
  *
- * Compares the tip of origin/main against the commit each production Railway
- * service (worker, app) is running, and raises a persisted system alert for any
- * service that has drifted for longer than the grace threshold (default 20 min).
- * Intended to run every 15 minutes from GitHub Actions
- * (.github/workflows/deploy-drift-monitor.yml — delivered as a patch, see
- * docs/deploy-drift-monitor.md).
+ * Checks that the tip of `main` has BOTH Railway deploy status contexts
+ * ("companyiq-v3 - worker", "companyiq-v3 - app") in state `success`. If the
+ * commit is older than the grace window (default 20 min) and either context is
+ * missing or not success, it opens/updates a GitHub Issue describing the drift
+ * and exits non-zero (so the Actions run is visibly red). Self-heals: closes the
+ * issue when all contexts return to success.
  *
- * Env:
- *   RAILWAY_API_TOKEN  (required) — Railway API token, read from a repo secret.
- *   DATABASE_URL       (required to raise/clear alerts) — the system_alerts DB.
- *   DEPLOY_DRIFT_THRESHOLD_MINUTES (optional, default 20)
+ * The ONLY secret used is the built-in GITHUB_TOKEN (contents:read, issues:write).
+ * No RAILWAY_API_TOKEN, no DATABASE_URL.
  *
- * Exit codes:
- *   0 — all services in sync (or drift still within grace); no action needed.
- *   1 — at least one service is alerting (drift past threshold) OR the monitor
- *       itself failed (git/Railway unreachable). Either way the CI run is red.
+ * Env: GITHUB_TOKEN (required), GITHUB_REPOSITORY (set by Actions),
+ *      DEPLOY_DRIFT_THRESHOLD_MINUTES (optional, default 20),
+ *      DEPLOY_DRIFT_REQUIRED_CONTEXTS (optional override).
  *
- * Run directly:  tsx server/scripts/deploy-drift-monitor.ts
+ * Exit: 0 = deployed or within grace; 1 = drift alert raised or a read failed.
  */
 
-import { runDeployDriftMonitor, DEPLOY_DRIFT_THRESHOLD_MINUTES } from "../lib/deploy-drift.js";
+import { runDeployDriftMonitor, DEPLOY_DRIFT_THRESHOLD_MINUTES, DEPLOY_DRIFT_REQUIRED_CONTEXTS } from "../lib/deploy-drift.js";
 
 async function main(): Promise<void> {
   console.log(
-    `[deploy-drift] checking Railway services against origin/main ` +
-      `(threshold ${DEPLOY_DRIFT_THRESHOLD_MINUTES} min)…`,
+    `[deploy-drift] checking tip of main for deploy status contexts ` +
+      `[${DEPLOY_DRIFT_REQUIRED_CONTEXTS.join(", ")}] (grace ${DEPLOY_DRIFT_THRESHOLD_MINUTES} min)…`,
   );
 
   const result = await runDeployDriftMonitor();
 
-  if (result.mainRef) {
-    console.log(
-      `[deploy-drift] origin/main tip = ${result.mainRef.sha.slice(0, 7)} ` +
-        `(committed ${new Date(result.mainRef.committedAtMs).toISOString()})`,
-    );
+  if (result.decision) {
+    const d = result.decision;
+    console.log(`[deploy-drift] main ${d.shortSha}, ${d.ageMinutes} min old`);
+    for (const c of d.contexts) console.log(`[deploy-drift]   ${c.context}: ${c.state}`);
+    console.log(`[deploy-drift] ${d.message}`);
   }
+  if (result.errors.length) for (const e of result.errors) console.error(`[deploy-drift] ERROR: ${e}`);
 
-  for (const ev of result.evaluations) {
-    const tag = ev.error ? "ERROR" : ev.shouldAlert ? "ALERT" : ev.drifted ? "WAIT " : "OK   ";
-    console.log(`[deploy-drift] ${tag} ${ev.message}`);
-  }
-
-  if (result.errors.length > 0) {
-    console.error(`[deploy-drift] ${result.errors.length} error(s):`);
-    for (const e of result.errors) console.error(`  - ${e}`);
-  }
-
-  if (result.alertsActive > 0) {
-    console.error(
-      `[deploy-drift] FAIL — ${result.alertsActive} service(s) drifting past the ` +
-        `${DEPLOY_DRIFT_THRESHOLD_MINUTES}-min threshold; system alert(s) raised.`,
-    );
+  if (result.alerted) {
+    console.error(`[deploy-drift] FAIL — drift alert raised (issue #${result.issueNumber}).`);
     process.exit(1);
   }
-
   if (result.hadError) {
-    console.error(`[deploy-drift] FAIL — monitor could not complete its checks (see errors above).`);
+    console.error(`[deploy-drift] FAIL — monitor could not complete its checks.`);
     process.exit(1);
   }
-
-  console.log(`[deploy-drift] OK — all checked services are in sync with origin/main.`);
+  if (result.issueNumber) console.log(`[deploy-drift] resolved — closed drift issue #${result.issueNumber}.`);
+  console.log(`[deploy-drift] OK.`);
   process.exit(0);
 }
 

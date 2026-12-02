@@ -1,168 +1,167 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  evaluateDrift,
+  decideDrift,
+  driftIssueTitle,
+  driftIssueBody,
   runDeployDriftMonitor,
-  deployDriftAlertKind,
   type MainRef,
-  type AlertSender,
-  type AlertClearer,
+  type ContextState,
+  type IssueApi,
 } from "./deploy-drift.js";
 
-const SHA_A = "151e20cee03b3f04a08ba859d871068d442b26f9";
-const SHA_B = "0a316e7000000000000000000000000000000000";
+const SHA = "151e20cee03b3f04a08ba859d871068d442b26f9";
+const REQUIRED = ["companyiq-v3 - worker", "companyiq-v3 - app"];
 
-function mainRef(ageMinutes: number, sha = SHA_A, nowMs = Date.now()): MainRef {
-  return { sha, committedAtMs: nowMs - ageMinutes * 60000 };
+function mainRef(ageMinutes: number, nowMs = Date.now()): MainRef {
+  return { sha: SHA, committedAtMs: nowMs - ageMinutes * 60000 };
 }
 
-/** Capturing mock alert sender + clearer. */
-function mockAlerts() {
-  const set: Array<{ kind: string; provider?: string; message: string }> = [];
-  const cleared: Array<{ kind: string; provider?: string }> = [];
-  const setAlert: AlertSender = (opts) => { set.push(opts); };
-  const clearAlert: AlertClearer = (kind, provider) => { cleared.push({ kind, provider }); };
-  return { set, cleared, setAlert, clearAlert };
-}
+// ─── decideDrift (pure core) ─────────────────────────────────────────────────────
 
-// ─── evaluateDrift (pure core) ──────────────────────────────────────────────────
-
-test("evaluateDrift: in sync → no alert", () => {
+test("decideDrift: both contexts success → deployed, no alert", () => {
   const now = Date.now();
-  const ev = evaluateDrift("worker", mainRef(120, SHA_A, now), SHA_A, now, 20);
-  assert.equal(ev.drifted, false);
-  assert.equal(ev.shouldAlert, false);
-  assert.match(ev.message, /in sync/);
+  const d = decideDrift(mainRef(120, now), { "companyiq-v3 - worker": "success", "companyiq-v3 - app": "success" }, now, REQUIRED, 20);
+  assert.equal(d.deployed, true);
+  assert.equal(d.shouldAlert, false);
+  assert.equal(d.problemContexts.length, 0);
 });
 
-test("evaluateDrift: drifted but within grace window → no alert", () => {
+test("decideDrift: missing context past grace → alert naming the context", () => {
   const now = Date.now();
-  const ev = evaluateDrift("worker", mainRef(5, SHA_A, now), SHA_B, now, 20);
-  assert.equal(ev.drifted, true);
-  assert.equal(ev.shouldAlert, false);
-  assert.equal(ev.driftAgeMin, 5);
-  assert.match(ev.message, /within 20-min grace/);
+  const d = decideDrift(mainRef(45, now), { "companyiq-v3 - worker": "success" }, now, REQUIRED, 20);
+  assert.equal(d.shouldAlert, true);
+  assert.equal(d.deployed, false);
+  assert.equal(d.problemContexts.length, 1);
+  assert.equal(d.problemContexts[0].context, "companyiq-v3 - app");
+  assert.equal(d.problemContexts[0].state, "missing");
+  assert.match(d.message, /companyiq-v3 - app/);
+  assert.match(d.message, /45 min/);
+  assert.match(d.message, new RegExp(SHA.slice(0, 7)));
 });
 
-test("evaluateDrift: drifted past threshold → alert names services, short SHAs, age", () => {
+test("decideDrift: failed context past grace → alert", () => {
   const now = Date.now();
-  const ev = evaluateDrift("app", mainRef(45, SHA_A, now), SHA_B, now, 20);
-  assert.equal(ev.drifted, true);
-  assert.equal(ev.shouldAlert, true);
-  assert.equal(ev.driftAgeMin, 45);
-  assert.match(ev.message, /app/);
-  assert.match(ev.message, new RegExp(SHA_A.slice(0, 7)));
-  assert.match(ev.message, new RegExp(SHA_B.slice(0, 7)));
-  assert.match(ev.message, /45 min/);
+  const d = decideDrift(mainRef(30, now), { "companyiq-v3 - worker": "success", "companyiq-v3 - app": "failure" }, now, REQUIRED, 20);
+  assert.equal(d.shouldAlert, true);
+  assert.equal(d.problemContexts[0].state, "failure");
 });
 
-test("evaluateDrift: exactly at threshold is NOT over (strictly greater)", () => {
+test("decideDrift: missing context WITHIN grace → waiting, no alert", () => {
   const now = Date.now();
-  const ev = evaluateDrift("worker", mainRef(20, SHA_A, now), SHA_B, now, 20);
-  assert.equal(ev.shouldAlert, false);
+  const d = decideDrift(mainRef(5, now), { "companyiq-v3 - worker": "success" }, now, REQUIRED, 20);
+  assert.equal(d.shouldAlert, false);
+  assert.equal(d.waiting, true);
+  assert.match(d.message, /within 20-min grace/);
 });
 
-test("evaluateDrift: unknown running commit → error, no alert", () => {
+test("decideDrift: exactly at threshold is NOT over (strictly greater)", () => {
   const now = Date.now();
-  const ev = evaluateDrift("worker", mainRef(120, SHA_A, now), null, now, 20);
-  assert.ok(ev.error);
-  assert.equal(ev.shouldAlert, false);
+  const d = decideDrift(mainRef(20, now), {}, now, REQUIRED, 20);
+  assert.equal(d.shouldAlert, false);
+  assert.equal(d.waiting, true);
 });
 
-// ─── deployDriftAlertKind ───────────────────────────────────────────────────────
+test("decideDrift: pending context past grace → alert", () => {
+  const now = Date.now();
+  const d = decideDrift(mainRef(60, now), { "companyiq-v3 - worker": "pending", "companyiq-v3 - app": "pending" }, now, REQUIRED, 20);
+  assert.equal(d.shouldAlert, true);
+  assert.equal(d.problemContexts.length, 2);
+});
 
-test("deployDriftAlertKind: per-service namespacing", () => {
-  assert.equal(deployDriftAlertKind("worker"), "deploy_drift:worker");
-  assert.equal(deployDriftAlertKind("App"), "deploy_drift:app");
+test("issue title/body name sha and contexts", () => {
+  const now = Date.now();
+  const d = decideDrift(mainRef(45, now), { "companyiq-v3 - worker": "success" }, now, REQUIRED, 20);
+  assert.equal(driftIssueTitle(d.shortSha), `Deploy drift: main ${SHA.slice(0, 7)} not deployed`);
+  const body = driftIssueBody(d);
+  assert.match(body, /companyiq-v3 - app/);
+  assert.match(body, new RegExp(SHA));
 });
 
 // ─── runDeployDriftMonitor (orchestration with injected deps) ───────────────────
 
-const SERVICES = [{ name: "worker", id: "w-id" }, { name: "app", id: "a-id" }];
+function mockIssues(openNum: number | null = null) {
+  const calls: string[] = [];
+  let open = openNum;
+  const api: IssueApi = {
+    findOpenDriftIssue: async () => open,
+    createIssue: async (t) => { calls.push(`create:${t}`); open = 123; return 123; },
+    updateIssue: async (n, t) => { calls.push(`update:${n}`); },
+    commentIssue: async (n) => { calls.push(`comment:${n}`); },
+    closeIssue: async (n) => { calls.push(`close:${n}`); open = null; },
+  };
+  return { api, calls };
+}
 
-test("runDeployDriftMonitor: all in sync → clears alerts, no raise, exit-clean", async () => {
+const states = (s: Record<string, ContextState>) => async () => s;
+
+test("monitor: drift past grace, no existing issue → creates issue, alerted", async () => {
   const now = Date.now();
-  const a = mockAlerts();
+  const m = mockIssues(null);
   const res = await runDeployDriftMonitor({
-    now: () => now,
-    thresholdMinutes: 20,
-    services: SERVICES,
-    getMainRef: () => mainRef(120, SHA_A, now),
-    getRunningCommit: async () => SHA_A,
-    setAlert: a.setAlert,
-    clearAlert: a.clearAlert,
+    token: "x", now: () => now, requiredContexts: REQUIRED, thresholdMinutes: 20,
+    getMainRef: async () => mainRef(45, now),
+    getContextStates: states({ "companyiq-v3 - worker": "success" }),
+    issueApi: m.api,
   });
-  assert.equal(res.hadError, false);
-  assert.equal(res.alertsActive, 0);
-  assert.equal(a.set.length, 0);
-  // both services cleared (self-heal)
-  assert.deepEqual(a.cleared.map((c) => c.kind).sort(), ["deploy_drift:app", "deploy_drift:worker"]);
+  assert.equal(res.alerted, true);
+  assert.equal(res.issueNumber, 123);
+  assert.ok(m.calls.some((c) => c.startsWith("create:Deploy drift")));
 });
 
-test("runDeployDriftMonitor: one service drifting past threshold → raises that alert only", async () => {
+test("monitor: drift with existing issue → updates, no duplicate", async () => {
   const now = Date.now();
-  const a = mockAlerts();
+  const m = mockIssues(55);
   const res = await runDeployDriftMonitor({
-    now: () => now,
-    thresholdMinutes: 20,
-    services: SERVICES,
-    getMainRef: () => mainRef(45, SHA_A, now),
-    getRunningCommit: async (id) => (id === "a-id" ? SHA_B : SHA_A), // app drifted, worker in sync
-    setAlert: a.setAlert,
-    clearAlert: a.clearAlert,
+    token: "x", now: () => now, requiredContexts: REQUIRED, thresholdMinutes: 20,
+    getMainRef: async () => mainRef(45, now),
+    getContextStates: states({}),
+    issueApi: m.api,
   });
-  assert.equal(res.alertsActive, 1);
-  assert.equal(a.set.length, 1);
-  assert.equal(a.set[0].kind, "deploy_drift:app");
-  assert.match(a.set[0].message, /app/);
-  // worker was in sync → cleared
-  assert.ok(a.cleared.some((c) => c.kind === "deploy_drift:worker"));
+  assert.equal(res.alerted, true);
+  assert.equal(res.issueNumber, 55);
+  assert.deepEqual(m.calls, ["update:55"]);
 });
 
-test("runDeployDriftMonitor: drift within grace → neither raise nor clear", async () => {
+test("monitor: deployed with open issue → closes it (self-heal), not alerted", async () => {
   const now = Date.now();
-  const a = mockAlerts();
+  const m = mockIssues(55);
   const res = await runDeployDriftMonitor({
-    now: () => now,
-    thresholdMinutes: 20,
-    services: [{ name: "worker", id: "w-id" }],
-    getMainRef: () => mainRef(5, SHA_A, now),
-    getRunningCommit: async () => SHA_B,
-    setAlert: a.setAlert,
-    clearAlert: a.clearAlert,
+    token: "x", now: () => now, requiredContexts: REQUIRED, thresholdMinutes: 20,
+    getMainRef: async () => mainRef(120, now),
+    getContextStates: states({ "companyiq-v3 - worker": "success", "companyiq-v3 - app": "success" }),
+    issueApi: m.api,
   });
-  assert.equal(res.alertsActive, 0);
-  assert.equal(a.set.length, 0);
-  assert.equal(a.cleared.length, 0);
+  assert.equal(res.alerted, false);
+  assert.ok(m.calls.includes("comment:55"));
+  assert.ok(m.calls.includes("close:55"));
 });
 
-test("runDeployDriftMonitor: Railway error for a service → hadError, no false clear", async () => {
+test("monitor: within grace → no issue action", async () => {
   const now = Date.now();
-  const a = mockAlerts();
+  const m = mockIssues(null);
   const res = await runDeployDriftMonitor({
-    now: () => now,
-    thresholdMinutes: 20,
-    services: [{ name: "worker", id: "w-id" }],
-    getMainRef: () => mainRef(120, SHA_A, now),
-    getRunningCommit: async () => { throw new Error("HTTP 500"); },
-    setAlert: a.setAlert,
-    clearAlert: a.clearAlert,
+    token: "x", now: () => now, requiredContexts: REQUIRED, thresholdMinutes: 20,
+    getMainRef: async () => mainRef(5, now),
+    getContextStates: states({}),
+    issueApi: m.api,
+  });
+  assert.equal(res.alerted, false);
+  assert.equal(m.calls.length, 0);
+});
+
+test("monitor: no token → hadError, no network", async () => {
+  const res = await runDeployDriftMonitor({ token: "" });
+  assert.equal(res.hadError, true);
+  assert.equal(res.decision, null);
+});
+
+test("monitor: GitHub read failure → hadError", async () => {
+  const res = await runDeployDriftMonitor({
+    token: "x",
+    getMainRef: async () => { throw new Error("HTTP 500"); },
+    getContextStates: states({}),
+    issueApi: mockIssues().api,
   });
   assert.equal(res.hadError, true);
-  assert.equal(a.set.length, 0);
-  assert.equal(a.cleared.length, 0); // did NOT clear what it couldn't verify
-});
-
-test("runDeployDriftMonitor: git read failure → hadError, no evaluations", async () => {
-  const a = mockAlerts();
-  const res = await runDeployDriftMonitor({
-    services: SERVICES,
-    getMainRef: () => { throw new Error("not a git repo"); },
-    getRunningCommit: async () => SHA_A,
-    setAlert: a.setAlert,
-    clearAlert: a.clearAlert,
-  });
-  assert.equal(res.hadError, true);
-  assert.equal(res.evaluations.length, 0);
-  assert.equal(res.mainRef, null);
 });
