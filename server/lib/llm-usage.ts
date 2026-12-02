@@ -92,6 +92,13 @@ const DEFAULT_PRICE_TABLE: PriceTable = {
   "deepseek-reasoner": { inputPerMillion: 0.56, outputPerMillion: 1.68 },
   "deepseek-chat": { inputPerMillion: 0.28, outputPerMillion: 0.42 },
   "deepseek": { inputPerMillion: 0.28, outputPerMillion: 0.42 },
+  // OpenRouter-routed DeepSeek V3.1 ("deepseek/deepseek-chat-v3.1"). normalizeModelName
+  // strips the provider namespace to "deepseek-chat-v3.1"; without this entry it would
+  // resolve via longest-substring to "deepseek-chat" and be charged at the DIRECT
+  // DeepSeek rate ($0.28/$0.42), which is wrong for the OpenRouter route. This more
+  // specific key wins by longest-substring. OpenRouter published list price (Dec 2026):
+  // $0.25/1M input, $0.95/1M output. Source: https://openrouter.ai/deepseek/deepseek-chat-v3.1
+  "deepseek-chat-v3.1": { inputPerMillion: 0.25, outputPerMillion: 0.95 },
   // Zhipu / GLM
   "glm-4.6": { inputPerMillion: 0.6, outputPerMillion: 2.2 },
   "glm-4": { inputPerMillion: 0.6, outputPerMillion: 2.2 },
