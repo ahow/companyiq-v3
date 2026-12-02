@@ -292,3 +292,40 @@ test("withCascadeInTrace tolerates a null/non-object trace by starting a fresh o
   assert.equal(out.cascade.stage, "arbiter-majority");
   assert.equal(out.gradedBy, "a+b");
 });
+
+// ── cited passage IDs round-trip through withCascadeInTrace (cascade-votes PR p5) ──
+// The votes field is typed unknown[], so enriched object votes carrying
+// citedPassageIds persist verbatim, while legacy bare-number votes still parse.
+import type { CascadeVote } from "./decision-trace.js";
+
+test("withCascadeInTrace persists enriched votes incl. citedPassageIds verbatim", () => {
+  const dt = buildDecisionTrace({
+    companyId: 7, measureId: "5.2", verdict: "Yes",
+    quotes: [{ text: "ev", source: "Doc" }],
+    canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "h",
+  });
+  const votes: CascadeVote[] = [
+    { provider: "deepseek", verdict: "Yes", score: 1, citedPassageIds: ["d0:Annual Report 2024"], unmatchedQuoteCount: 0 },
+    { provider: "glm-4.6-zai", verdict: "Yes", score: 1, citedPassageIds: ["d0:Annual Report 2024", "d1:ESG Report"], unmatchedQuoteCount: 1 },
+  ];
+  const cascade = { stage: "agreed", providers: ["deepseek", "glm-4.6-zai"], votes };
+  const out = withCascadeInTrace(dt, cascade, "deepseek+glm-4.6-zai") as any;
+  assert.equal(out.cascade.votes.length, 2);
+  assert.deepEqual(out.cascade.votes[0].citedPassageIds, ["d0:Annual Report 2024"]);
+  assert.equal(out.cascade.votes[0].score, 1);
+  assert.equal(out.cascade.votes[1].unmatchedQuoteCount, 1);
+  assert.deepEqual(out.cascade.votes[1].citedPassageIds, ["d0:Annual Report 2024", "d1:ESG Report"]);
+});
+
+test("withCascadeInTrace still parses legacy bare-number votes (backward compat)", () => {
+  const dt = buildDecisionTrace({
+    companyId: 7, measureId: "5.3", verdict: "No",
+    quotes: [{ text: "ev", source: "Doc" }],
+    canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "h",
+  });
+  // A trace written before the cited-passage change: votes are bare numbers.
+  const legacyCascade = { stage: "agreed", providers: ["deepseek", "glm-4.6-zai"], votes: [0, 0] };
+  const out = withCascadeInTrace(dt, legacyCascade, "deepseek+glm-4.6-zai") as any;
+  assert.deepEqual(out.cascade.votes, [0, 0], "legacy numeric votes preserved as-is");
+  assert.equal(out.cascade.votes[0].citedPassageIds, undefined, "no cited passages on legacy entries");
+});

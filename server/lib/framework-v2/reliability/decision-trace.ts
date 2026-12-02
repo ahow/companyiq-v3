@@ -115,13 +115,40 @@ export interface CascadeTrace {
   /** The providers actually used to grade this cell, in order. Under PR #87 these
    *  reflect the ACTUAL answering provider rather than the configured one. */
   providers?: string[];
-  /** The per-provider votes/verdicts collected during the cascade. */
+  /** The per-provider votes/verdicts collected during the cascade. Kept
+   *  `unknown[]` (not `CascadeVote[]`) ON PURPOSE for backward compatibility:
+   *  traces persisted before the cited-passage change carry bare numeric scores
+   *  here, so consumers must tolerate both shapes. New writers use {@link
+   *  CascadeVote}. */
   votes?: unknown[];
   /** For arbitrated (3-way / arbiter-majority) cells, which side the arbiter
    *  sided with. Absent when no arbiter ran. */
   arbiterSidedWith?: string;
   /** Allow additive analyzer telemetry (e.g. downgradeSuppressed) without a type
    *  change. */
+  [key: string]: unknown;
+}
+
+/** One grader's vote within {@link CascadeTrace.votes}, as written by the current
+ *  scoreWithCascade path. Additive over the older bare-number shape: `score` is
+ *  the numeric score that used to live directly in `votes[]`, now carried inside
+ *  the entry alongside the human-readable `verdict`, the grading `provider`, and
+ *  — new (cascade-votes PR p5) — the evidence passages THAT grader cited plus a
+ *  count of its quotes that matched no pack passage. All fields are optional so a
+ *  consumer can read whichever it needs; extra fields are tolerated. Readers must
+ *  still handle legacy entries that are a bare number rather than this object. */
+export interface CascadeVote {
+  /** The grader whose vote this is (positionally mirrors CascadeTrace.providers). */
+  provider?: string;
+  /** Human-readable verdict for this grader's score (e.g. "Yes" / "No"). */
+  verdict?: string;
+  /** The numeric score this grader returned (what `votes[]` held pre-change). */
+  score?: number;
+  /** Document-segment passage IDs this grader cited (see deriveCitedPassageIds in
+   *  evidence-gate.ts). Empty array when the grader cited nothing matchable. */
+  citedPassageIds?: string[];
+  /** This grader's non-diagnostic quotes that matched no pack passage. */
+  unmatchedQuoteCount?: number;
   [key: string]: unknown;
 }
 
