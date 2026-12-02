@@ -1,5 +1,5 @@
 /**
- * #83 — Canonical "latest VISIBLE snapshot per company" selection.
+ * #83 / #89 — Canonical "latest VISIBLE snapshot per company" selection.
  *
  * PROBLEM (observed on framework 21):
  *   The per-company "latest" snapshot selection ordered snapshots by created_at
@@ -9,24 +9,37 @@
  *   canonical example — status='completed' but completed_jobs=9 / total_jobs=13
  *   with failed_jobs=4. Its snapshot (analysis_results id 863) holds only 9
  *   companies yet is NEWER than the last healthy full snapshot (id 862, batch
- *   2538, 2339/2339 complete). So for those 9 companies the PARTIAL re-run was
- *   surfaced as the visible "latest", shadowing their good result.
+ *   2538, 2339/2339 complete).
  *
- * FIX:
- *   A snapshot may be selected as a company's visible "latest" only when ALL of:
+ * FIX — OPTION (b), PER-COMPANY completion (Andy's decision):
+ *   Selectability is decided PER COMPANY, not per whole batch. An individual
+ *   company's snapshot may be selected as that company's visible "latest" only
+ *   when ALL of:
  *     (a) acceptance_state ∉ {rejected, recovered}; AND
- *     (b) its batch is GENUINELY complete — status='completed' AND failed_jobs=0
- *         AND completed_jobs === total_jobs (a partial re-run fails this even
- *         though its status is 'completed'); OR the row is not tied to any batch
- *         (batchId == null — legacy/manual snapshots are kept visible, they
- *         cannot be "a snapshot of a partial batch").
+ *     (b) that company's OWN analysis job completed — companyJobStatus ===
+ *         'completed' (NOT 'failed'/'cancelled') — regardless of whether sibling
+ *         jobs in the same batch failed; OR the row is not tied to any batch
+ *         (batchId == null — legacy/manual snapshots are kept visible).
+ *     Fallback: for a legacy batch-tied row that carries no per-company job
+ *     record (companyJobStatus == null/undefined), fall back to the batch-level
+ *     genuine-completion check (isGenuinelyCompleteBatch) so pre-analysis_jobs
+ *     data is not silently hidden.
+ *
  *   Among the eligible snapshots that contain a company, the newest created_at
- *   wins. Ineligible snapshots can never be selected even when newer.
+ *   wins. Ineligible memberships can never be selected even when newer.
+ *
+ *   INVARIANT preserved: a partial batch never wins a framework WHOLESALE —
+ *   because selection is per company, a partial re-run's snapshot is selectable
+ *   only for the companies whose own job completed and that it actually contains;
+ *   companies not in it (or whose job failed/cancelled) are unaffected. So e.g.
+ *   batch 2537's 9 genuinely-completed companies become selectable (and, being
+ *   newer, win over 2538 for those 9), while its 4 failed company jobs stay
+ *   excluded and every other fw21 company keeps its clean 2538 result.
  *
  * This module is the pure, identity-agnostic source of truth so the rule is
  * independently testable and every caller that selects "the latest snapshot per
  * company" applies exactly the same predicate. It branches only on
- * acceptance/batch-completion state — never on any framework/company/topic id.
+ * acceptance/job-completion state — never on any framework/company/topic id.
  */
 
 /** acceptance_state values that hide a snapshot from display/export. */
@@ -50,6 +63,13 @@ export interface SnapshotBatchRow {
   completedJobs?: number | null;
   /** batch_runs.failed_jobs (null when no batch) */
   failedJobs?: number | null;
+  /**
+   * #89 — this company's OWN per-company job status for this batch
+   * (analysis_jobs.status ∈ {completed, failed, cancelled}). null/undefined when
+   * the row is not tied to a batch, or for legacy batches that predate the
+   * per-company analysis_jobs ledger. Drives OPTION (b) per-company selection.
+   */
+  companyJobStatus?: string | null;
 }
 
 /**
@@ -74,10 +94,22 @@ export function isGenuinelyCompleteBatch(row: {
   return completed === total;
 }
 
+/** per-company analysis_jobs.status that counts as a genuine completion. */
+const COMPLETED_JOB_STATUS = "completed";
+
 /**
- * True when a snapshot row may be surfaced as a company's visible "latest":
+ * #89 — OPTION (b) PER-COMPANY selectability. True when THIS company's snapshot
+ * membership may be surfaced as its visible "latest":
  *   acceptance_state ∉ {rejected, recovered}, AND
- *   (not tied to any batch) OR (its batch is genuinely complete).
+ *   (not tied to any batch) OR
+ *   (this company's OWN job completed — companyJobStatus === 'completed'), OR
+ *   (legacy batch-tied row with no per-company job record → fall back to the
+ *    batch-level genuine-completion check).
+ *
+ * A company whose own job failed/cancelled is never selectable, even if sibling
+ * jobs in the same batch completed; conversely a company whose own job completed
+ * IS selectable even if sibling jobs in the same batch failed (that is the whole
+ * point of per-company selection vs the earlier batch-wholesale rule).
  */
 export function isSelectableSnapshot(row: SnapshotBatchRow): boolean {
   if (
@@ -88,6 +120,12 @@ export function isSelectableSnapshot(row: SnapshotBatchRow): boolean {
   }
   // Not tied to any batch → cannot be a partial-batch snapshot → selectable.
   if (row.batchId == null) return true;
+  // Primary rule: decide on THIS company's own job outcome when we have it.
+  if (row.companyJobStatus != null) {
+    return row.companyJobStatus === COMPLETED_JOB_STATUS;
+  }
+  // Fallback for legacy batch-tied rows with no per-company job record: keep the
+  // batch-level genuine-completion guard so pre-analysis_jobs data is not hidden.
   return isGenuinelyCompleteBatch(row);
 }
 
