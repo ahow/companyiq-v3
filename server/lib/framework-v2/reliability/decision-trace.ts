@@ -90,6 +90,39 @@ export interface DecisionTrace {
   /** FAIL-LOUD: concrete reasons the record could not be fully attributed. Empty
    *  array when the decision is fully bound; NEVER left undefined/blank. */
   diagnostics: string[];
+
+  // ── Cascade voting detail (additive; written by the scoreWithCascade path) ──
+  /** The per-grader cascade voting detail as computed at scoring time: the stage
+   *  reached, the providers actually used, the per-provider votes/verdicts, and
+   *  (for arbitrated cells) which side the arbiter sided with. Persisted so future
+   *  analysis need not reconstruct it from the model_id string. Absent when the
+   *  measure was not scored via the cascade path. */
+  cascade?: CascadeTrace;
+  /** The grader-provenance label (e.g. "deepseek+glm-4.6-zai",
+   *  "...+gpt5-arbiter(arbiter->deepseek)") mirroring measure_scores.model_id,
+   *  captured here so consumers need not re-parse model_id. Absent when unknown. */
+  gradedBy?: string;
+}
+
+/** Cascade voting detail persisted inside a {@link DecisionTrace}. Shape mirrors
+ *  the `_cascade` structure built by scoreWithCascade in analyzer.ts. Kept loose
+ *  (extra fields allowed) so the analyzer can attach telemetry (e.g.
+ *  `downgradeSuppressed`) without a type change here. */
+export interface CascadeTrace {
+  /** Cascade stage that produced the final verdict: "agreed" | "3-way" |
+   *  "arbiter-majority" (and any future stage label). */
+  stage?: string;
+  /** The providers actually used to grade this cell, in order. Under PR #87 these
+   *  reflect the ACTUAL answering provider rather than the configured one. */
+  providers?: string[];
+  /** The per-provider votes/verdicts collected during the cascade. */
+  votes?: unknown[];
+  /** For arbitrated (3-way / arbiter-majority) cells, which side the arbiter
+   *  sided with. Absent when no arbiter ran. */
+  arbiterSidedWith?: string;
+  /** Allow additive analyzer telemetry (e.g. downgradeSuppressed) without a type
+   *  change. */
+  [key: string]: unknown;
 }
 
 /** Minimal framework shape needed to compute the immutable framework hash. */
@@ -225,4 +258,38 @@ export function buildDecisionTrace(input: {
     validation: { flaggedForReview, status },
     diagnostics,
   };
+}
+
+// ── Cascade voting detail persisted into decision_trace (additive) ────────────
+/**
+ * Pure: merge the cascade voting detail (`_cascade`) and the grader-provenance
+ * label (`_gradedBy`) into a decision_trace jsonb value WITHOUT overwriting any
+ * existing trace data. Returns the (possibly new) trace object.
+ *
+ * - `cascade` is written to `trace.cascade` only when it is a non-null, non-array
+ *   object (the `_cascade` structure built by scoreWithCascade).
+ * - `gradedBy` is written to `trace.gradedBy` only when it is a non-empty string.
+ * - A no-op (returns the trace unchanged, aside from the object copy) when neither
+ *   value is usable. Tolerant of a null/undefined/non-object trace (starts fresh).
+ *
+ * This only ADDS fields; `evidencePassages`, `diagnostics`, `selfConsistencyVote`
+ * and every other existing field are preserved. Mirrors
+ * withSelfConsistencyVoteInTrace in scoring-fix-flags.ts.
+ */
+export function withCascadeInTrace(
+  trace: unknown,
+  cascade: unknown,
+  gradedBy: unknown,
+): unknown {
+  const cascadeUsable =
+    cascade !== null && typeof cascade === "object" && !Array.isArray(cascade);
+  const gradedByStr = typeof gradedBy === "string" ? gradedBy.trim() : "";
+  if (!cascadeUsable && gradedByStr === "") return trace;
+  const base: Record<string, unknown> =
+    trace && typeof trace === "object" && !Array.isArray(trace)
+      ? { ...(trace as Record<string, unknown>) }
+      : {};
+  if (cascadeUsable) base.cascade = cascade;
+  if (gradedByStr !== "") base.gradedBy = gradedByStr;
+  return base;
 }

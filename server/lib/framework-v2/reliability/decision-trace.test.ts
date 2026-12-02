@@ -176,3 +176,119 @@ test("a negative (No) verdict without evidence is a clean pass (no positive-evid
   assert.equal(trace.validation.status, "pass");
   assert.equal(trace.diagnostics.length, 0);
 });
+
+// ── withCascadeInTrace: persist cascade voting detail (additive) ────────────────
+// Proves that a cascade-scored measure's _cascade + _gradedBy land in the saved
+// decision_trace, and that evidencePassages / other fields are preserved intact.
+
+import { withCascadeInTrace } from "./decision-trace.js";
+
+// A representative arbiter-majority _cascade as built by scoreWithCascade.
+function arbiterCascade() {
+  return {
+    stage: "arbiter-majority",
+    providers: ["deepseek", "glm-4.6-zai", "gpt5-arbiter"],
+    votes: [
+      { provider: "deepseek", verdict: "Yes" },
+      { provider: "glm-4.6-zai", verdict: "No" },
+      { provider: "gpt5-arbiter", verdict: "Yes" },
+    ],
+    arbiterSidedWith: "deepseek",
+  };
+}
+
+test("withCascadeInTrace persists cascade votes + providers + arbiterSidedWith + gradedBy", () => {
+  const dt = buildDecisionTrace({
+    companyId: 42,
+    measureId: "1.1",
+    verdict: "Yes",
+    quotes: [{ text: "The Board approved the AI strategy in 2024.", source: "Annual Report", page: 12 }],
+    canonicalRuleTrace: substantiveTrace(),
+    runId: 777,
+    frameworkId: 13,
+    frameworkVersion: 2,
+    frameworkHash: "fwhash",
+  });
+  const gradedBy = "deepseek+glm-4.6-zai+gpt5-arbiter(arbiter->deepseek)";
+  const out = withCascadeInTrace(dt, arbiterCascade(), gradedBy) as any;
+
+  // cascade detail persisted
+  assert.ok(out.cascade, "cascade block is present");
+  assert.equal(out.cascade.stage, "arbiter-majority");
+  assert.deepEqual(out.cascade.providers, ["deepseek", "glm-4.6-zai", "gpt5-arbiter"]);
+  assert.equal(out.cascade.votes.length, 3);
+  assert.equal(out.cascade.votes[0].provider, "deepseek");
+  assert.equal(out.cascade.votes[1].verdict, "No");
+  assert.equal(out.cascade.arbiterSidedWith, "deepseek");
+  // gradedBy persisted
+  assert.equal(out.gradedBy, gradedBy);
+
+  // existing fields preserved intact (purely additive)
+  assert.equal(out.schemaVersion, 1);
+  assert.equal(out.runId, 777);
+  assert.equal(out.verdict, "Yes");
+  assert.equal(out.validation.status, "pass");
+  assert.equal(out.evidencePassages.length, 1, "evidencePassages preserved");
+  assert.equal(out.evidencePassages[0].page, 12);
+  assert.deepEqual(out.evidenceBoundToClauses, substantiveTrace().clausesUsed);
+  assert.equal(out.canonicalRule?.ruleId, "rule:1.1");
+});
+
+test("withCascadeInTrace: agreed (two-provider) cascade persists stage + providers + votes", () => {
+  const dt = buildDecisionTrace({
+    companyId: 1, measureId: "2.3", verdict: "No",
+    quotes: [{ text: "ev", source: "Doc" }],
+    canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "h",
+  });
+  const cascade = { stage: "agreed", providers: ["deepseek", "glm-4.6-zai"], votes: ["No", "No"] };
+  const out = withCascadeInTrace(dt, cascade, "deepseek+glm-4.6-zai") as any;
+  assert.equal(out.cascade.stage, "agreed");
+  assert.deepEqual(out.cascade.providers, ["deepseek", "glm-4.6-zai"]);
+  assert.equal(out.cascade.arbiterSidedWith, undefined, "no arbiter on an agreed cell");
+  assert.equal(out.gradedBy, "deepseek+glm-4.6-zai");
+  assert.equal(out.evidencePassages.length, 1);
+});
+
+test("withCascadeInTrace preserves additive analyzer telemetry on _cascade (e.g. downgradeSuppressed)", () => {
+  const dt = buildDecisionTrace({
+    companyId: 1, measureId: "3.1", verdict: "Yes",
+    quotes: [{ text: "ev", source: "Doc" }],
+    canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "h",
+  });
+  const cascade = { ...arbiterCascade(), downgradeSuppressed: true };
+  const out = withCascadeInTrace(dt, cascade, "x+y") as any;
+  assert.equal(out.cascade.downgradeSuppressed, true);
+});
+
+test("withCascadeInTrace is a no-op when neither cascade nor gradedBy is usable", () => {
+  const dt = buildDecisionTrace({
+    companyId: 1, measureId: "4.1", verdict: "No",
+    quotes: [{ text: "ev", source: "Doc" }],
+    canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "h",
+  });
+  // non-cascade measure: _cascade undefined, _gradedBy undefined
+  const out = withCascadeInTrace(dt, undefined, undefined) as any;
+  assert.equal(out.cascade, undefined, "no cascade field added");
+  assert.equal(out.gradedBy, undefined, "no gradedBy field added");
+  assert.equal(out.evidencePassages.length, 1, "trace otherwise intact");
+  // empty-string / non-object inputs are also ignored
+  const out2 = withCascadeInTrace(dt, "not-an-object", "   ") as any;
+  assert.equal(out2.cascade, undefined);
+  assert.equal(out2.gradedBy, undefined);
+});
+
+test("withCascadeInTrace does not overwrite an existing selfConsistencyVote already in the trace", () => {
+  const base: any = { schemaVersion: 1, evidencePassages: [{ text: "ev" }], selfConsistencyVote: "3/3 Yes" };
+  const out = withCascadeInTrace(base, arbiterCascade(), "a+b") as any;
+  assert.equal(out.selfConsistencyVote, "3/3 Yes", "existing self-consistency vote preserved");
+  assert.ok(out.cascade, "cascade added alongside it");
+  assert.equal(out.gradedBy, "a+b");
+  assert.equal(out.evidencePassages.length, 1);
+});
+
+test("withCascadeInTrace tolerates a null/non-object trace by starting a fresh object", () => {
+  const out = withCascadeInTrace(null, arbiterCascade(), "a+b") as any;
+  assert.ok(out && typeof out === "object");
+  assert.equal(out.cascade.stage, "arbiter-majority");
+  assert.equal(out.gradedBy, "a+b");
+});

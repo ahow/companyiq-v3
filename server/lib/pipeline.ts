@@ -57,7 +57,7 @@ import { resolveFrozenCorpus, RetrievalFunnel } from "./retrieval-funnel.js";
 import { runBoundedPool } from "./bounded-pool.js";
 import { computeMissingRequiredDocTypes, planCompletenessResearch, buildDocTypeResearchQuery } from "./completeness-research.js";
 import { extractGuidanceObject } from "./framework-guidance-audit.js"; // B4: parse structured guidance for qualifyingInstance aggregation
-import { buildDecisionTrace, computeFrameworkContentHash } from "./framework-v2/reliability/decision-trace.js"; // WS-B: per-decision traceability
+import { buildDecisionTrace, computeFrameworkContentHash, withCascadeInTrace } from "./framework-v2/reliability/decision-trace.js"; // WS-B: per-decision traceability
 import { runTemporalValidation, type TemporalContext } from "./temporal-validation.js";
 import { shouldVerifyDocument, verifyDocumentCompany } from "./company-verification.js";
 import { classifyProvenance, classifyEntityAttribution, isEntityAttributionExclusionEnabled, provenanceToSourceType, isProvenanceRobustnessEnabled, type IrTenantBinding } from "./provenance.js";
@@ -4123,10 +4123,16 @@ async function runAnalyzePhase(opts: {
             if (!Array.isArray(dt.diagnostics)) dt.diagnostics = [];
             dt.diagnostics.push(`topic-term-gate:${(m as any).topicTermGateReason ?? "downgraded"}`);
           }
+          // Persist the cascade voting detail (stage / providers actually used /
+          // per-provider votes / arbiterSidedWith) and the grader-provenance label
+          // into the decision_trace jsonb so future analysis need not reconstruct
+          // it from the model_id string. Purely additive — no-op when the measure
+          // was not scored via the cascade path; never overwrites other trace data.
+          const dtWithCascade = withCascadeInTrace(dt, (m as any)._cascade, (m as any)._gradedBy);
           // CHANGE 6 (reuses SCORING_VOTE_EXPORT): persist the self-consistency vote
           // inside the decision_trace jsonb without overwriting other trace data, so
           // the export can read it back. No-op when the flag is off or no vote exists.
-          return withSelfConsistencyVoteInTrace(dt, (m as any).selfConsistencyVote, scoringVoteExportEnabled());
+          return withSelfConsistencyVoteInTrace(dtWithCascade, (m as any).selfConsistencyVote, scoringVoteExportEnabled());
         })(),
 
         // DIAGNOSTIC-ONLY score-write provenance (batch-1255 §6.2): which job
