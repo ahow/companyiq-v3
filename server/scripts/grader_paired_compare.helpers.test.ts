@@ -12,6 +12,7 @@ import {
   collectProviders,
   offListProviders,
   corpusFingerprint,
+  buildAbortedEntry,
 } from "./grader_paired_compare.js";
 
 test("normProvider: blank/undefined → unknown", () => {
@@ -74,4 +75,41 @@ test("corpusFingerprint is stable and order-sensitive to doc ids", () => {
   const c = corpusFingerprint([3, 2, 1], ["aaa", "bb", "c"]);
   assert.equal(a, b);
   assert.notEqual(a, c);
+});
+
+test("buildAbortedEntry records a cascade stage timeout as aborted", () => {
+  const co = { id: 145, name: "Acme PLC", batchId: 26 };
+  // Mirror analyzer.ts's CascadeStageTimeoutError: name="StageTimeoutError", with a
+  // message — without importing analyzer.ts (which would pull DB/LLM deps).
+  const err = new Error("cascade stage 'deepseek' exceeded 120000ms (treated as failed)");
+  err.name = "StageTimeoutError";
+  assert.deepEqual(buildAbortedEntry(co, err), {
+    companyId: 145,
+    companyName: "Acme PLC",
+    anchorBatchId: 26,
+    aborted: true,
+    abortReason: "cascade stage 'deepseek' exceeded 120000ms (treated as failed)",
+    abortKind: "StageTimeoutError",
+  });
+});
+
+test("buildAbortedEntry records a generic error as aborted (abortKind falls back to Error)", () => {
+  const co = { id: 7, name: "Beta Corp", batchId: 21 };
+  const err = new Error("some other scoring failure");
+  // A plain Error has name "Error".
+  const out = buildAbortedEntry(co, err);
+  assert.equal(out.aborted, true);
+  assert.equal(out.companyId, 7);
+  assert.equal(out.companyName, "Beta Corp");
+  assert.equal(out.anchorBatchId, 21);
+  assert.equal(out.abortReason, "some other scoring failure");
+  assert.equal(out.abortKind, "Error");
+});
+
+test("buildAbortedEntry tolerates a non-Error throw", () => {
+  const co = { id: 9, name: "Gamma Ltd", batchId: 21 };
+  const out = buildAbortedEntry(co, "boom");
+  assert.equal(out.aborted, true);
+  assert.equal(out.abortReason, "boom");
+  assert.equal(out.abortKind, "Error");
 });

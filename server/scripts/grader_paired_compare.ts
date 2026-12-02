@@ -180,6 +180,37 @@ export function corpusFingerprint(docIds: number[], texts: string[]): string {
   return h.digest("hex").slice(0, 16);
 }
 
+// Shape of an "aborted" company report entry: a per-company scoring error
+// (CascadeStageTimeoutError or any other throw) is recorded as an aborted entry so
+// the company is visible in the report and the run continues to the next company.
+export type AbortedEntry = {
+  companyId: number;
+  companyName: string;
+  anchorBatchId: number;
+  aborted: true;
+  abortReason: string;
+  abortKind: string;
+};
+
+// Build an aborted report entry from a company + the thrown error. Pure + exported
+// for testing. abortReason is the error message (falling back to String(err));
+// abortKind is the error's `name` (e.g. "StageTimeoutError" for a cascade stage
+// timeout), falling back to "Error".
+export function buildAbortedEntry(
+  co: { id: number; name: string; batchId: number },
+  e: unknown,
+): AbortedEntry {
+  const err = e as { message?: unknown; name?: unknown } | null | undefined;
+  return {
+    companyId: co.id,
+    companyName: co.name,
+    anchorBatchId: co.batchId,
+    aborted: true,
+    abortReason: String(err?.message ?? e),
+    abortKind: (typeof err?.name === "string" && err.name) ? err.name : "Error",
+  };
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -232,7 +263,7 @@ async function main() {
   installWriteGuard(pool);
   log(`verdict cache DISABLED; EXPERIMENT_NO_FALLBACK=1 SCORING_PROVIDER_PINNED=1; write-guard ARMED; ledger tag="${LLM_USAGE_TAG}"`);
 
-  const { analyzeCompanyMeasures } = await import("../lib/analyzer.js");
+  const { analyzeCompanyMeasures, CascadeStageTimeoutError } = await import("../lib/analyzer.js");
   const storage = await import("../storage.js");
   const { runWithLlmContext } = await import("../lib/llm-usage.js");
   const { runWithDiagContext } = await import("../lib/diag-context.js");
@@ -446,65 +477,86 @@ async function main() {
 
   for (let i = 0; i < targets.length; i++) {
     const co = targets[i];
+    // loadFrozenDocs + the no-docs skip stay OUTSIDE the try: a frozen-docs skip is a
+    // "skipped" company (no report entry), NOT an "aborted" one.
     const docs = await loadFrozenDocs(co.id, co.batchId);
     if (!docs.texts.length) { log(`company ${co.id} ${co.name}: no frozen docs (anchor batch ${co.batchId}) — skipping`); continue; }
     const fp = corpusFingerprint(docs.docIds, docs.texts);
     log(`company ${co.id} ${co.name}: corpusSource=${docs.corpusSource} docs=${docs.docIds.length} fp=${fp} (anchor batch ${co.batchId})`);
 
-    // Alternating order: A-first on even index, B-first on odd — so ordering cannot
-    // bias one arm. The SAME frozen docs object is fed to both arms (pack reuse).
-    const aFirst = (i % 2) === 0;
-    const firstArm = aFirst ? ARM_A : ARM_B;
-    const secondArm = aFirst ? ARM_B : ARM_A;
-    // Noise arm for the first NOISE_ARM_SIZE companies (full run only): a 2nd pass of
-    // each arm under ":armA2"/":armB2" tags to quantify scorer nondeterminism.
-    const inNoiseArm = !CONFIG_CHECK && i < NOISE_ARM_SIZE;
+    // Per-company scoring is wrapped so a CascadeStageTimeoutError (or ANY other
+    // per-company scoring error) is recorded as an aborted entry and the run
+    // continues to the next company — a single stuck company never kills the whole
+    // run (which previously fell through to main().catch → process.exit(1), writing
+    // no JSON and leaving every later company unscored).
+    try {
+      // Alternating order: A-first on even index, B-first on odd — so ordering cannot
+      // bias one arm. The SAME frozen docs object is fed to both arms (pack reuse).
+      const aFirst = (i % 2) === 0;
+      const firstArm = aFirst ? ARM_A : ARM_B;
+      const secondArm = aFirst ? ARM_B : ARM_A;
+      // Noise arm for the first NOISE_ARM_SIZE companies (full run only): a 2nd pass of
+      // each arm under ":armA2"/":armB2" tags to quantify scorer nondeterminism.
+      const inNoiseArm = !CONFIG_CHECK && i < NOISE_ARM_SIZE;
 
-    const firstTag = firstArm.label;
-    const secondTag = secondArm.label;
-    const firstVerdicts = await scorePass(co.id, co.name, docs, firstArm, firstTag, co.batchId);
-    const secondVerdicts = await scorePass(co.id, co.name, docs, secondArm, secondTag, co.batchId);
+      const firstTag = firstArm.label;
+      const secondTag = secondArm.label;
+      const firstVerdicts = await scorePass(co.id, co.name, docs, firstArm, firstTag, co.batchId);
+      const secondVerdicts = await scorePass(co.id, co.name, docs, secondArm, secondTag, co.batchId);
 
-    const armA = aFirst ? firstVerdicts : secondVerdicts;
-    const armB = aFirst ? secondVerdicts : firstVerdicts;
+      const armA = aFirst ? firstVerdicts : secondVerdicts;
+      const armB = aFirst ? secondVerdicts : firstVerdicts;
 
-    const offA = offListProviders(armA, ARM_A.allow);
-    const offB = offListProviders(armB, ARM_B.allow);
-    const dropped = offA.length > 0 || offB.length > 0;
+      const offA = offListProviders(armA, ARM_A.allow);
+      const offB = offListProviders(armB, ARM_B.allow);
+      const dropped = offA.length > 0 || offB.length > 0;
 
-    let noiseA2: MeasureVerdict[] | undefined, noiseB2: MeasureVerdict[] | undefined;
-    if (inNoiseArm) {
-      noiseA2 = await scorePass(co.id, co.name, docs, ARM_A, "armA2", co.batchId);
-      noiseB2 = await scorePass(co.id, co.name, docs, ARM_B, "armB2", co.batchId);
+      let noiseA2: MeasureVerdict[] | undefined, noiseB2: MeasureVerdict[] | undefined;
+      if (inNoiseArm) {
+        noiseA2 = await scorePass(co.id, co.name, docs, ARM_A, "armA2", co.batchId);
+        noiseB2 = await scorePass(co.id, co.name, docs, ARM_B, "armB2", co.batchId);
+      }
+
+      const entry = {
+        companyId: co.id,
+        companyName: co.name,
+        anchorBatchId: co.batchId,
+        corpusSource: docs.corpusSource,
+        corpusDocCount: docs.docIds.length,
+        corpusFingerprint: fp,
+        aFirst,
+        armA: { providersSeen: collectProviders(armA), offList: offA, measures: armA },
+        armB: { providersSeen: collectProviders(armB), offList: offB, measures: armB },
+        dropped,
+        ...(inNoiseArm ? { noiseA2, noiseB2 } : {}),
+      };
+      report.push(entry);
+
+      log(`company ${co.id}: armA providers=${entry.armA.providersSeen.join(",")} (off-list ${offA.join(",") || "none"}); armB providers=${entry.armB.providersSeen.join(",")} (off-list ${offB.join(",") || "none"})${dropped ? " — DROPPED (off-list provider)" : ""}`);
+    } catch (e: any) {
+      // Per-company scoring error — record as aborted and continue. Handles the
+      // CascadeStageTimeoutError (stage timeout) specifically, and any other throw
+      // generically, so one company never aborts the whole run. This is NOT a fatal
+      // setup error (those still exit via main().catch).
+      const stageTimeout = e instanceof CascadeStageTimeoutError;
+      const kind = e?.name || "Error";
+      log(`company ${co.id} ${co.name}: ABORTED — ${kind}: ${e?.message}${stageTimeout ? " (cascade stage timeout)" : ""}`);
+      report.push(buildAbortedEntry(co, e));
+      continue;
     }
-
-    const entry = {
-      companyId: co.id,
-      companyName: co.name,
-      anchorBatchId: co.batchId,
-      corpusSource: docs.corpusSource,
-      corpusDocCount: docs.docIds.length,
-      corpusFingerprint: fp,
-      aFirst,
-      armA: { providersSeen: collectProviders(armA), offList: offA, measures: armA },
-      armB: { providersSeen: collectProviders(armB), offList: offB, measures: armB },
-      dropped,
-      ...(inNoiseArm ? { noiseA2, noiseB2 } : {}),
-    };
-    report.push(entry);
-
-    log(`company ${co.id}: armA providers=${entry.armA.providersSeen.join(",")} (off-list ${offA.join(",") || "none"}); armB providers=${entry.armB.providersSeen.join(",")} (off-list ${offB.join(",") || "none"})${dropped ? " — DROPPED (off-list provider)" : ""}`);
   }
 
+  const abortedCount = report.filter((r) => r && r.aborted === true).length;
   writeFileSync(OUT_JSON, JSON.stringify({
     framework: FRAMEWORK_ID,
     workspace: WORKSPACE_ID,
     mode: CONFIG_CHECK ? "config-check" : "full",
     armA: { primary: ARM_A.primary, secondary: ARM_A.secondary, arbiter: ARM_A.arbiter },
     armB: { primary: ARM_B.primary, secondary: ARM_B.secondary, arbiter: ARM_B.arbiter },
+    abortedCount,
     companies: report,
   }, null, 2));
-  log(`wrote ${OUT_JSON} (${report.length} companies)`);
+  log(`wrote ${OUT_JSON} (${report.length} companies, ${abortedCount} aborted)`);
 }
 
 // Only run main() when executed directly (so the pure helpers can be imported by
