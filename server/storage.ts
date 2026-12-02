@@ -11,6 +11,7 @@ import { diagTags, getDiagContext } from "./lib/diag-context.js";
 import { restoreCompanyToLastCompleted, INTERMEDIATE_STATUSES } from "./lib/restore-completed.js";
 import { frozenCorpusContentHashReuse, frameworkScopeConfigEnrichEnabled, frozenCorpusFrameworkScopedEnabled } from "./lib/scoring-fix-flags.js";
 import { enrichFrameworkScopeConfig } from "./lib/framework-scope-config.js";
+import { selectLatestSelectablePerCompany } from "./lib/latest-snapshot-selection.js";
 import { type AttemptOwnership, type FenceDb, runFencedWrite, fenceLogScore, fenceLogTerminal, dispatchRevokedReason, lockJobAndBatch, claimPredicate, successCompletionPredicate, failureRecordPredicate, ownershipFromContext } from "./lib/lifecycle-fence.js";
 import {
   documentUpsertFingerprint,
@@ -3845,6 +3846,53 @@ export async function getAnalysisResultsMeta(workspaceId: number) {
     .from(schema.analysisResults)
     .where(eq(schema.analysisResults.workspaceId, workspaceId))
     .orderBy(desc(schema.analysisResults.createdAt));
+}
+
+// #83 — For a framework, return the latest SELECTABLE snapshot per company:
+// newest created_at wins, but a snapshot is eligible only when it is NOT
+// rejected/recovered AND its batch genuinely completed (status='completed' with
+// failed_jobs=0 and completed_jobs=total_jobs) — OR it is not tied to any batch.
+// A partial re-run whose batch_runs.status happens to read 'completed' (e.g. batch
+// 2537: 9/13, 4 failed) is therefore excluded and can never shadow the last
+// healthy full snapshot. Returns a map of company_id -> winning analysis_results
+// id. Read-only; shares the exact predicate as the pure selection module so it is
+// independently testable (server/lib/latest-snapshot-selection.ts).
+export async function getLatestSelectableSnapshotPerCompany(
+  frameworkId: number,
+  workspaceId: number,
+): Promise<Map<number, number>> {
+  const rows = (await db.execute(sql`
+    SELECT arc.company_id,
+           ar.id AS result_id,
+           ar.batch_id,
+           ar.acceptance_state,
+           ar.created_at,
+           b.status AS batch_status,
+           b.total_jobs,
+           b.completed_jobs,
+           b.failed_jobs
+      FROM analysis_result_companies arc
+      JOIN analysis_results ar ON ar.id = arc.result_id
+      LEFT JOIN batch_runs b ON b.id = ar.batch_id
+     WHERE ar.framework_id = ${frameworkId}
+       AND ar.workspace_id = ${workspaceId}
+       AND arc.company_id IS NOT NULL
+  `).then((x: any) => x.rows)) as any[];
+  const memberships = rows.map((r) => ({
+    companyId: Number(r.company_id),
+    resultId: Number(r.result_id),
+    batchId: r.batch_id == null ? null : Number(r.batch_id),
+    acceptanceState: r.acceptance_state as string | null,
+    createdAt: r.created_at as string,
+    batchStatus: r.batch_status as string | null,
+    totalJobs: r.total_jobs == null ? null : Number(r.total_jobs),
+    completedJobs: r.completed_jobs == null ? null : Number(r.completed_jobs),
+    failedJobs: r.failed_jobs == null ? null : Number(r.failed_jobs),
+  }));
+  const selected = selectLatestSelectablePerCompany(memberships);
+  const out = new Map<number, number>();
+  for (const [companyId, row] of selected) out.set(companyId, row.resultId);
+  return out;
 }
 
 // Full single result including results_data, fetched on demand (e.g. CSV export).
