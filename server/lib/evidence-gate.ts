@@ -933,3 +933,116 @@ export function gateEvidenceWithRepair<Q extends QuoteInput>(
     keptQuotes,
   };
 }
+
+
+
+// ────────────────────────────────────────────────────────────────────────────
+// Cited-passage derivation (cascade-votes PR p5)
+// ────────────────────────────────────────────────────────────────────────────
+//
+// WHY: the cascade persists each grader's VOTE, but not which evidence passages
+// that grader cited. Future labelling wants to check citations as well as
+// verdicts, so we map each grader's returned quotes back to the evidence-pack
+// passages and store the resulting passage IDs alongside the vote.
+//
+// GRANULARITY: the flat evidence pack a grader is shown only exposes passages at
+// DOCUMENT level, via its own `--- DOCUMENT: <title> [<url>] ---` headers (see
+// parsePackSegments). Chunk-level identity (`docUrl#seqInDoc`, used by the
+// passage-retrieval quote ledger) is assembled upstream and is NOT present in the
+// flat pack text handed to scoreWithCascade, so the finest ID we can robustly and
+// honestly recover here is the DOCUMENT segment the quote is traced to. The IDs
+// below mirror the DOCUMENT component of that canonical scheme, prefixed with the
+// passage's ordinal position in the pack (`d<idx>:<segment-id>`) so two documents
+// that happen to share a title never collide.
+//
+// DERIVATION is PURE / DB-FREE and reuses the gate's OWN matching primitives, so a
+// quote is attributed to a passage exactly when the gate would consider it to have
+// provenance in that passage:
+//   (1) prefer the segment named by the quote's own source/sourceUrl
+//       (resolveDocumentSegmentWithPolicy), but ONLY when the quote text actually
+//       appears in that segment (checkProvenanceWithPolicy);
+//   (2) otherwise, attribute to the first segment whose text contains the quote.
+//
+// FAILURE MODES (all recorded, never silently dropped):
+//   - diagnostic sidecar quotes (sourceUrl LIKE 'diag://%') are excluded entirely
+//     — never cited, never counted;
+//   - a quote that matches NO segment (fabricated, or a quote whose ellipsis spans
+//     straddle two segments, or a pack with no DOCUMENT headers) is counted in
+//     `unmatchedQuoteCount` rather than dropped;
+//   - an empty / absent quote list yields { citedPassageIds: [], unmatched: 0 }.
+
+/** Each grader's cited evidence passages, derived from its returned quotes. */
+export interface CitedPassageDerivation {
+  /** Document-segment passage IDs the grader's non-diagnostic quotes were traced
+   *  to — de-duplicated, in first-seen order. Format: `d<packOrdinal>:<segment-id>`
+   *  where segment-id is the pack's own DOCUMENT label (title, else URL). */
+  citedPassageIds: string[];
+  /** Non-diagnostic quotes that matched no pack passage (recorded, not dropped). */
+  unmatchedQuoteCount: number;
+}
+
+function isDiagnosticQuoteSourceUrl(sourceUrl?: string | null): boolean {
+  return (sourceUrl || "").trim().toLowerCase().startsWith("diag://");
+}
+
+/**
+ * Map a grader's returned quotes back to the evidence-pack DOCUMENT passages they
+ * came from. Pure; never mutates inputs. See the block comment above for the
+ * matching rules, granularity and failure modes. `policy` defaults to the gate's
+ * resolved policy (EVIDENCE_GATE_POLICY, default v2) so attribution uses the same
+ * provenance semantics as the gate itself.
+ */
+export function deriveCitedPassageIds(
+  packText: string,
+  quotes: Array<{ text?: string; source?: string; sourceUrl?: string }> | null | undefined,
+  policy?: GatePolicyVersion,
+): CitedPassageDerivation {
+  const pol = resolveGatePolicy(policy);
+  const list = Array.isArray(quotes) ? quotes : [];
+  const segments = parsePackSegments(packText || "");
+  const citedPassageIds: string[] = [];
+  const seen = new Set<string>();
+  let unmatchedQuoteCount = 0;
+
+  for (const q of list) {
+    // Exclude diagnostic sidecar quotes entirely (never cited, never counted).
+    if (isDiagnosticQuoteSourceUrl(q?.sourceUrl)) continue;
+    const text = typeof q?.text === "string" ? q.text.trim() : "";
+    if (text.length === 0) continue;
+
+    let matchedIdx = -1;
+
+    // (1) Prefer the segment the quote itself names, verified by provenance.
+    const sourceHint = (q?.source || q?.sourceUrl || "").trim();
+    if (sourceHint && segments.length > 0) {
+      const seg = resolveDocumentSegmentWithPolicy(pol, sourceHint, segments);
+      if (seg) {
+        const idx = segments.indexOf(seg);
+        if (idx >= 0 && checkProvenanceWithPolicy(pol, text, seg.text)) matchedIdx = idx;
+      }
+    }
+
+    // (2) Fallback: first segment whose text contains the quote.
+    if (matchedIdx < 0 && segments.length > 0) {
+      for (let i = 0; i < segments.length; i++) {
+        if (checkProvenanceWithPolicy(pol, text, segments[i].text)) {
+          matchedIdx = i;
+          break;
+        }
+      }
+    }
+
+    if (matchedIdx < 0) {
+      unmatchedQuoteCount++;
+      continue;
+    }
+
+    const id = `d${matchedIdx}:${segments[matchedIdx].id}`;
+    if (!seen.has(id)) {
+      seen.add(id);
+      citedPassageIds.push(id);
+    }
+  }
+
+  return { citedPassageIds, unmatchedQuoteCount };
+}

@@ -126,7 +126,7 @@ import {
   type PromptSegment,
 } from "./model-cost.js";
 import type { IrTenantBinding } from "./provenance.js";
-import { gateEvidence, gateEvidenceWithRepair, parsePackSegments, type EvidenceGateResult, type DocumentSegment } from "./evidence-gate.js";
+import { gateEvidence, gateEvidenceWithRepair, parsePackSegments, deriveCitedPassageIds, type EvidenceGateResult, type DocumentSegment } from "./evidence-gate.js";
 import { detectRationaleScoreInconsistency } from "./rationale-consistency.js";
 import { extractGuidanceObject, stripStructuredGuidanceBlock } from "./framework-guidance-audit.js";
 import { createHash } from "crypto";
@@ -5931,6 +5931,20 @@ async function scoreWithCascade(opts: {
   const s1 = stage1.score;
   const s2 = stage2.score;
 
+  // Cited-passage capture (cascade-votes PR p5): build one enriched vote entry per
+  // grader, carrying the grader's numeric score (what `votes[]` held before),
+  // its human-readable verdict, the provider, and the evidence-pack DOCUMENT
+  // passages THAT grader cited (derived from its OWN surviving quotes — not the
+  // merged canonical quote set). Purely additive; derivation is pure/DB-free and
+  // reuses the gate's provenance semantics. See deriveCitedPassageIds.
+  const buildVote = (provider: string, stageResult: MeasureResult, score: number) => {
+    const { citedPassageIds, unmatchedQuoteCount } = deriveCitedPassageIds(
+      evidenceText,
+      stageResult.quotes || [],
+    );
+    return { provider, verdict: verdictLabel(score), score, citedPassageIds, unmatchedQuoteCount };
+  };
+
   // ─── Agreement (~80% of cells) ──────────────────────────────────
   if (s1 === s2) {
     // Pick the richer result as the canonical one: prefer positive verdicts with quotes
@@ -5951,7 +5965,11 @@ async function scoreWithCascade(opts: {
       confidence: "High",
       ...propagateConsistencySignal([stage1, stage2]),
       _gradedBy: `${primary}+${secondary}`,
-      _cascade: { stage: "agreed", providers: [primary, secondary], votes: [s1, s2] },
+      _cascade: {
+        stage: "agreed",
+        providers: [primary, secondary],
+        votes: [buildVote(primary, stage1, s1), buildVote(secondary, stage2, s2)],
+      },
     } as MeasureResult & { _gradedBy?: string; _cascade?: any };
   }
 
@@ -5987,7 +6005,11 @@ async function scoreWithCascade(opts: {
       verdictNuance: `Three-way split: ${primary}=${verdictLabel(s1)}, ${secondary}=${verdictLabel(s2)}, ${arbiter}=${verdictLabel(s3)}. Analyst review recommended.`,
       ...propagateConsistencySignal([stage1, stage2, stage3]),
       _gradedBy: `${primary}+${secondary}+${arbiter}(3-way)`,
-      _cascade: { stage: "3-way", providers: [primary, secondary, arbiter], votes },
+      _cascade: {
+        stage: "3-way",
+        providers: [primary, secondary, arbiter],
+        votes: [buildVote(primary, stage1, s1), buildVote(secondary, stage2, s2), buildVote(arbiter, stage3, s3)],
+      },
     } as MeasureResult & { _gradedBy?: string; _cascade?: any };
   }
 
@@ -6020,7 +6042,7 @@ async function scoreWithCascade(opts: {
     _cascade: {
       stage: "arbiter",
       providers: [primary, secondary, arbiter],
-      votes,
+      votes: [buildVote(primary, stage1, s1), buildVote(secondary, stage2, s2), buildVote(arbiter, stage3, s3)],
       arbiterSidedWith,
     },
   } as MeasureResult & { _gradedBy?: string; _cascade?: any };
