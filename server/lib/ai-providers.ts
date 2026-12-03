@@ -316,6 +316,28 @@ export function assertMockModeSafe(env: NodeJS.ProcessEnv = process.env): void {
   }
 }
 
+// ─── Prod guard: refuse EXPERIMENT_NO_FALLBACK in a production / Railway runtime ─
+// EXPERIMENT_NO_FALLBACK is a paired-experiment control: it turns OFF provider
+// fallback so a stage failure aborts the company (fail-loud) instead of being
+// graded by a substitute provider. That is correct for an offline experiment but
+// catastrophic in production — a transient provider blip would abort real scoring
+// jobs. So, exactly like the mock-mode guard above, we refuse to start the worker
+// if EXPERIMENT_NO_FALLBACK is set inside a production/Railway runtime. Small,
+// exported, side-effect-free so it is unit-testable.
+export function assertNoFallbackSafe(env: NodeJS.ProcessEnv = process.env): void {
+  const noFallbackEnabled = ["1", "true"].includes(
+    (env.EXPERIMENT_NO_FALLBACK || "").trim().toLowerCase(),
+  );
+  if (noFallbackEnabled && isProductionRuntime(env)) {
+    throw new Error(
+      "[ai-providers] FATAL: EXPERIMENT_NO_FALLBACK is enabled in a production/Railway runtime. " +
+      "It disables provider fallback (a stage failure aborts the company instead of being graded by " +
+      "a substitute), which is an offline-experiment control only and would abort real scoring jobs on " +
+      "any transient provider blip — refusing to start. Unset EXPERIMENT_NO_FALLBACK in this environment.",
+    );
+  }
+}
+
 // ─── ItemB part 2: unambiguous non-scoring sentinel for mock/stub responses ──
 // A mock/stub provider response must NEVER be coerceable to a real score. The
 // mock returns this explicit JSON sentinel for every `json:true` completion; the

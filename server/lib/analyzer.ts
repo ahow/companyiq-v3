@@ -1,6 +1,6 @@
 import * as storage from "../storage.js";
 import { coerceDataPatterns } from "./framework-data-patterns.js";
-import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider, isUnscoredSentinel } from "./ai-providers.js";
+import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider, isUnscoredSentinel, experimentNoFallbackEnabled } from "./ai-providers.js";
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
@@ -5718,20 +5718,40 @@ export async function runCascadeStage<T>(args: {
   run: (provider: string) => Promise<T>;
   isLifecycleCancelled: (e: any) => boolean;
   onFallback?: (info: { role: string; from: string; to: string; reason: string }) => void;
+  // A2 (actual-provider): fires with the provider that ACTUALLY produced the
+  // returned value — the primary on a first-try success, or the fallback when the
+  // stage fell back. The caller uses this to record _gradedBy / _cascade.providers
+  // against the provider that really answered (not the configured/intended one).
+  onProvider?: (provider: string) => void;
+  // A1 (fail-loud override, tests / explicit callers). When true, the stage never
+  // falls back even if `fallback` is non-null.
+  noFallback?: boolean;
 }): Promise<T> {
-  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback } = args;
+  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback, onProvider, noFallback } = args;
   try {
-    return await withStageTimeout(run(provider), provider, stageTimeoutMs);
+    const value = await withStageTimeout(run(provider), provider, stageTimeoutMs);
+    onProvider?.(provider);
+    return value;
   } catch (err: any) {
     if (isLifecycleCancelled(err)) throw err; // never convert a cancellation to a fallback
-    if (!fallback) throw err; // fallback disabled → preserve pre-I81 fail-loud
+    // A1 (Gap 1 fix): honor EXPERIMENT_NO_FALLBACK / SCORING_PROVIDER_PINNED
+    // DIRECTLY here so a cascade stage never silently swaps to its fallback route
+    // (e.g. primary→openrouter) during a paired experiment — even if a non-null
+    // fallback was passed. Previously EXPERIMENT_NO_FALLBACK only suppressed
+    // fallback inside completeScoring; the ProviderScoringError it threw was caught
+    // here and fell back anyway. Now the stage fails loud, so the company is
+    // aborted/excluded rather than graded by a substitute provider.
+    const suppressFallback = noFallback || experimentNoFallbackEnabled() || scoringProviderPinnedEnabled();
+    if (!fallback || suppressFallback) throw err; // fallback disabled → fail-loud
     const why = err instanceof CascadeStageTimeoutError
       ? `timeout>${stageTimeoutMs}ms`
       : (err?.message || "error");
     onFallback?.({ role, from: provider, to: fallback, reason: String(why).slice(0, 160) });
     // Fallback attempt is itself timeout-bounded; if it also fails, that error
     // propagates (no invented results).
-    return await withStageTimeout(run(fallback), fallback, stageTimeoutMs);
+    const value = await withStageTimeout(run(fallback), fallback, stageTimeoutMs);
+    onProvider?.(fallback);
+    return value;
   }
 }
 
@@ -5760,7 +5780,11 @@ async function scoreWithCascade(opts: {
   // stage never silently swaps to a different model mid-run. Combined with the
   // existing deterministic seed this makes identical evidence score on the same
   // model every run. When OFF, the fallbacks are computed exactly as before.
-  const providerPinned = scoringProviderPinnedEnabled();
+  // A1 (Gap 1 fix): EXPERIMENT_NO_FALLBACK now ALSO pins the cascade stages
+  // (nulls the per-stage fallbacks) so the paired-experiment "no fallback"
+  // contract is honoured end-to-end, not only inside completeScoring. This is in
+  // addition to the fail-loud guard inside runCascadeStage (defence in depth).
+  const providerPinned = scoringProviderPinnedEnabled() || experimentNoFallbackEnabled();
   const primaryFallback = providerPinned ? null : normaliseCascadeFallback(settings.cascadePrimaryFallback, primary);
   const secondaryFallback = providerPinned ? null : normaliseCascadeFallback(settings.cascadeSecondaryFallback, secondary);
   const arbiterFallback = providerPinned ? null : normaliseCascadeFallback(settings.cascadeArbiterFallback, arbiter);
@@ -5917,14 +5941,25 @@ async function scoreWithCascade(opts: {
       `[CASCADE-FALLBACK] role=${info.role} from=${info.from} to=${info.to} ` +
       `company=${companyId ?? "-"} measure=${measure.measureId ?? "-"} reason=${JSON.stringify(info.reason)}`,
     );
+  // A2 (Gap 2 fix): record the provider that ACTUALLY answered each stage, not the
+  // configured name. Defaults to the configured provider; runCascadeStage's
+  // onProvider callback overwrites it with the fallback name if the stage fell back.
+  // Used below in _gradedBy and _cascade.providers so the arm-matching / provider
+  // check sees the real grader (and a silent fallback can no longer masquerade as
+  // the intended provider). Labels only — never changes a verdict.
+  let actualPrimary = primary;
+  let actualSecondary = secondary;
+  let actualArbiter = arbiter;
   const [stage1, stage2] = await Promise.all([
     runCascadeStage({
       provider: primary, fallback: primaryFallback, role: "primary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
+      onProvider: (p) => { actualPrimary = p; },
     }),
     runCascadeStage({
       provider: secondary, fallback: secondaryFallback, role: "secondary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
+      onProvider: (p) => { actualSecondary = p; },
     }),
   ]);
 
@@ -5964,11 +5999,11 @@ async function scoreWithCascade(opts: {
       quotes: uniqueQuotes,
       confidence: "High",
       ...propagateConsistencySignal([stage1, stage2]),
-      _gradedBy: `${primary}+${secondary}`,
+      _gradedBy: `${actualPrimary}+${actualSecondary}`,
       _cascade: {
         stage: "agreed",
-        providers: [primary, secondary],
-        votes: [buildVote(primary, stage1, s1), buildVote(secondary, stage2, s2)],
+        providers: [actualPrimary, actualSecondary],
+        votes: [buildVote(actualPrimary, stage1, s1), buildVote(actualSecondary, stage2, s2)],
       },
     } as MeasureResult & { _gradedBy?: string; _cascade?: any };
   }
@@ -5985,6 +6020,7 @@ async function scoreWithCascade(opts: {
   const stage3 = await runCascadeStage({
     provider: arbiter, fallback: arbiterFallback, role: "arbiter",
     stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
+    onProvider: (p) => { actualArbiter = p; },
   });
   const s3 = stage3.score;
 
@@ -6002,13 +6038,13 @@ async function scoreWithCascade(opts: {
       ...stage3,
       quotes: uniqueQuotes,
       confidence: "Review-required",
-      verdictNuance: `Three-way split: ${primary}=${verdictLabel(s1)}, ${secondary}=${verdictLabel(s2)}, ${arbiter}=${verdictLabel(s3)}. Analyst review recommended.`,
+      verdictNuance: `Three-way split: ${actualPrimary}=${verdictLabel(s1)}, ${actualSecondary}=${verdictLabel(s2)}, ${actualArbiter}=${verdictLabel(s3)}. Analyst review recommended.`,
       ...propagateConsistencySignal([stage1, stage2, stage3]),
-      _gradedBy: `${primary}+${secondary}+${arbiter}(3-way)`,
+      _gradedBy: `${actualPrimary}+${actualSecondary}+${actualArbiter}(3-way)`,
       _cascade: {
         stage: "3-way",
-        providers: [primary, secondary, arbiter],
-        votes: [buildVote(primary, stage1, s1), buildVote(secondary, stage2, s2), buildVote(arbiter, stage3, s3)],
+        providers: [actualPrimary, actualSecondary, actualArbiter],
+        votes: [buildVote(actualPrimary, stage1, s1), buildVote(actualSecondary, stage2, s2), buildVote(actualArbiter, stage3, s3)],
       },
     } as MeasureResult & { _gradedBy?: string; _cascade?: any };
   }
@@ -6029,20 +6065,20 @@ async function scoreWithCascade(opts: {
   );
 
   // Which of primary/secondary did the arbiter side with?
-  const arbiterSidedWith = s3 === s1 ? primary : (s3 === s2 ? secondary : "neither");
+  const arbiterSidedWith = s3 === s1 ? actualPrimary : (s3 === s2 ? actualSecondary : "neither");
 
   return {
     ...canonical,
     quotes: uniqueQuotes,
     confidence: "Medium",
     verdictNuance: canonical.verdictNuance
-      || `Arbiter (${arbiter}) sided with ${arbiterSidedWith} on this verdict.`,
+      || `Arbiter (${actualArbiter}) sided with ${arbiterSidedWith} on this verdict.`,
     ...propagateConsistencySignal([stage1, stage2, stage3]),
-    _gradedBy: `${primary}+${secondary}+${arbiter}(arbiter→${arbiterSidedWith})`,
+    _gradedBy: `${actualPrimary}+${actualSecondary}+${actualArbiter}(arbiter→${arbiterSidedWith})`,
     _cascade: {
       stage: "arbiter",
-      providers: [primary, secondary, arbiter],
-      votes: [buildVote(primary, stage1, s1), buildVote(secondary, stage2, s2), buildVote(arbiter, stage3, s3)],
+      providers: [actualPrimary, actualSecondary, actualArbiter],
+      votes: [buildVote(actualPrimary, stage1, s1), buildVote(actualSecondary, stage2, s2), buildVote(actualArbiter, stage3, s3)],
       arbiterSidedWith,
     },
   } as MeasureResult & { _gradedBy?: string; _cascade?: any };
