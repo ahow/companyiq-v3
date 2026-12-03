@@ -32,6 +32,7 @@ import { extractVerdictOverrideReason } from "../lib/verdict-override.js";
 // WP02/A1 (additive): explicit research-state accounting. Pure derivation —
 // never affects scores/verdicts; attached to responses as metadata only.
 import { buildManifest, deriveResearchStatus, researchStatusCsvColumns, deriveEvidenceCompleteness, deriveQuoteReuse } from "../../shared/research-state.js";
+import { BASE_RESULT_CSV_HEADERS, SOURCE_DOCUMENTS_HEADER, measureCsvHeaders, researchCsvHeaders, deriveMeasureTitles, resultCsvBaseCells, resultCsvMeasureCells, resultCsvSourceDocsCell, resultCsvResearchCells } from "../lib/result-csv-row.js";
 // RC1: checklist embedding content check flags (central scoring-fix flags module).
 import { rc1EmbeddingContentCheckEnabled, rc1ChecklistContentFetchChars, p1CorpusRefreshEndpointEnabled, frameworkLineageFreezeEnabled, freezeFrameworkKey, csvRunManifestExportEnabled, scoringVoteExportEnabled, attributionManualDomainsAtGateEnabled, pinnedDocumentsEnabled, unionOwnDomains, normalizeDomain, snapshotNonDefaultScoringFixFlags, formatVoteString, runHeaderFullFlagSnapshotEnabled, readSelfConsistencyVoteFromTrace, checklistSourceTypeClassifyEnabled, confidenceFlagsExportEnabled } from "../lib/scoring-fix-flags.js";
 // Read-only retrieval confidence flags (own-document discovery/starvation signals).
@@ -887,27 +888,14 @@ apiRouter.get("/frameworks/:id/results/csv", async (req: Request, res: Response)
       rows = rows.filter((r: any) => r.researchStatus?.comprehensive !== false);
     }
 
-    // ── escaping / quote filters — identical conventions to /results/:id/csv ──
+    // ── escaping — identical convention to /results/:id/csv. (Quote filtering,
+    // measure/base cell mapping etc. now live in the shared result-csv-row helper.)
     const escapeCSV = (val: any) => {
       const str = String(val ?? "");
       return str.includes(",") || str.includes('"') || str.includes("\n")
         ? `"${str.replace(/"/g, '""')}"`
         : str;
     };
-    const DIAG_SOURCE_URL_PREFIX = "diag://";
-    const DIAG_SOURCES = new Set(["retrieval-diagnostic", "evidence-gate"]);
-    const isRealQuote = (q: any): boolean => {
-      if (!q) return false;
-      const url = (q.sourceUrl || "").trim();
-      if (url.toLowerCase().startsWith(DIAG_SOURCE_URL_PREFIX)) return false;
-      const src = (q.source || "").trim().toLowerCase();
-      if (DIAG_SOURCES.has(src)) return false;
-      const text = (q.text || "").trim();
-      if (!text) return false;
-      if (text.startsWith('{"v":') || text.startsWith('{"topChunks"') || text.startsWith('{"quotesTotal"')) return false;
-      return true;
-    };
-    const realQuotes = (quotes: any[] | null | undefined): any[] => (quotes || []).filter(isRealQuote);
 
     const formatDate = (d: Date) =>
       new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
@@ -917,122 +905,40 @@ apiRouter.get("/frameworks/:id/results/csv", async (req: Request, res: Response)
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/"/g, "'")}"`);
 
-    // Measure titles derived from the first row that has measureScores (same as
-    // /results/:id/csv).
-    const measureTitles: string[] = [];
-    for (const r of rows) {
-      if (r.measureScores && Array.isArray(r.measureScores) && r.measureScores.length > 0) {
-        r.measureScores.forEach((ms: any) => {
-          if (ms.title && !measureTitles.includes(ms.title)) measureTitles.push(ms.title);
-        });
-        break;
-      }
-    }
-
-    // Base (feature-flag-off) column set — byte-for-byte the default column set of
-    // /results/:id/csv, with a leading provenance column so the merged export still
-    // says which snapshot each company's row came from.
-    const baseHeaders = ["Company", "ISIN", "Sector", "Country", "Analysis Status", "Total Score (%)", "Measures Met", "Measures Total", "Coverage Level", "Missing Tier 1 Sources", "Source Result ID", "Source Batch ID", "Source Snapshot Date"];
-    const measureHeaders: string[] = [];
-    for (const title of measureTitles) {
-      measureHeaders.push(`${title} - Score`);
-      measureHeaders.push(`${title} - Rationale`);
-      measureHeaders.push(`${title} - Supporting Quote`);
-      measureHeaders.push(`${title} - Source Document`);
-      measureHeaders.push(`${title} - Source Link`);
-      measureHeaders.push(`${title} - Confidence`);
-      measureHeaders.push(`${title} - Rule ID`);
-      measureHeaders.push(`${title} - Rule Version`);
-      measureHeaders.push(`${title} - Rule Provenance`);
-      measureHeaders.push(`${title} - Rule Source Field`);
-      measureHeaders.push(`${title} - Framework Hash`);
-      measureHeaders.push(`${title} - Fallback Reason`);
-      measureHeaders.push(`${title} - Validation Status`);
-      measureHeaders.push(`${title} - Trace Diagnostics`);
-    }
-    const researchHeaders = researchStatusCsvColumns(null).map((c) => c.header);
-    const headers = [...baseHeaders, ...measureHeaders, "Source Documents", ...researchHeaders];
+    // Column set + per-company cell mapping come from the SHARED result-csv-row
+    // helper, so this framework-scoped export is field-by-field identical to the
+    // established per-snapshot GET /results/:id/csv (base, feature-flag-OFF column
+    // set). The only addition is a 3-column provenance block (which snapshot each
+    // company's row came from), inserted right after the base columns.
+    // server/lib/result-csv-row.test.ts locks the two exports to parity.
+    const measureTitles = deriveMeasureTitles(rows);
+    const PROVENANCE_HEADERS = ["Source Result ID", "Source Batch ID", "Source Snapshot Date"];
+    const headers = [
+      ...BASE_RESULT_CSV_HEADERS,
+      ...PROVENANCE_HEADERS,
+      ...measureCsvHeaders(measureTitles),
+      SOURCE_DOCUMENTS_HEADER,
+      ...researchCsvHeaders(),
+    ];
     res.write(headers.map(escapeCSV).join(","));
 
     for (const r of rows) {
-      const binaryTotalScore = r.totalScore ?? "";
-      const binaryMeasuresMet = r.measuresMetCount ?? "";
-      const baseValues = [
-        r.companyName || "",
-        r.isin || "",
-        r.sector || "",
-        r.country || "",
-        r.analysisStatus || "",
-        binaryTotalScore,
-        binaryMeasuresMet,
-        r.measuresTotalCount ?? "",
-        r.coverageLevel || "unknown",
-        (r.missingTier1 || []).join("; "),
+      // Base + measure + Source Documents + research cells all come from the
+      // shared helper (field-by-field identical to GET /results/:id/csv). The
+      // 3-column provenance block is spliced in right after the base cells to
+      // match the header layout above.
+      const provenanceValues = [
         r._sourceResultId ?? "",
         r._sourceBatchId ?? "",
         r._sourceCreatedAt ? formatDate(new Date(r._sourceCreatedAt)) : "",
       ];
-
-      const titleToUrl: Record<string, string> = {};
-      for (const doc of (r.sourceDocuments || [])) {
-        if (doc.title && doc.url) titleToUrl[doc.title.toLowerCase()] = doc.url;
-        if (doc.url) titleToUrl[doc.url.toLowerCase()] = doc.url;
-      }
-
-      const measureValues: string[] = [];
-      for (const title of measureTitles) {
-        const ms = (r.measureScores || []).find((m: any) => m.title === title);
-        if (ms) {
-          measureValues.push(normalizeVerdict(ms.verdict || (ms.score > 0 ? "Yes" : "No")));
-          measureValues.push(ms.evidenceSummary || "");
-          const quotes = realQuotes(ms.quotes).map((q: any) => q.text).filter(Boolean);
-          if (isMet(ms.verdict, ms.score)) {
-            measureValues.push(quotes.join(" | "));
-          } else {
-            measureValues.push("");
-          }
-          const sourceNames: string[] = [];
-          const sourceLinks: string[] = [];
-          const seenSources = new Set<string>();
-          for (const q of realQuotes(ms.quotes)) {
-            if (!q.source) continue;
-            const srcKey = q.source.toLowerCase();
-            if (seenSources.has(srcKey)) continue;
-            seenSources.add(srcKey);
-            sourceNames.push(q.source);
-            const url = titleToUrl[srcKey] || "";
-            if (url) {
-              sourceLinks.push(url);
-            } else {
-              const matchedKey = Object.keys(titleToUrl).find((k) => k.includes(srcKey) || srcKey.includes(k));
-              sourceLinks.push(matchedKey ? titleToUrl[matchedKey] : "");
-            }
-          }
-          measureValues.push(sourceNames.join(" ; "));
-          measureValues.push(sourceLinks.join(" ; "));
-          measureValues.push(ms.confidence || "Low");
-          const dt = ms.decisionTrace || null;
-          const cr = dt?.canonicalRule || null;
-          measureValues.push(cr?.ruleId ?? "");
-          measureValues.push(cr?.ruleVersion != null ? String(cr.ruleVersion) : "");
-          measureValues.push(cr?.provenance ?? "");
-          measureValues.push(cr?.sourceField ?? "");
-          measureValues.push(dt?.frameworkHash ?? "");
-          measureValues.push(dt?.fallbackActivated ? (dt?.fallbackReason ?? "") : "");
-          measureValues.push(dt?.validation?.status ?? "");
-          measureValues.push((dt?.diagnostics || []).join(" | "));
-        } else {
-          measureValues.push("", "", "", "", "", "", "", "", "", "", "", "", "", "");
-        }
-      }
-
-      const sourceDocs = (r.sourceDocuments || [])
-        .map((d: any) => `${d.title || ""} [${d.url || ""}]`)
-        .filter(Boolean)
-        .join(" ; ");
-      const researchValues = researchStatusCsvColumns(r.researchStatus).map((c) => c.value);
-
-      const rowValues = [...baseValues, ...measureValues, sourceDocs, ...researchValues];
+      const rowValues = [
+        ...resultCsvBaseCells(r),
+        ...provenanceValues,
+        ...resultCsvMeasureCells(r, measureTitles),
+        resultCsvSourceDocsCell(r),
+        ...resultCsvResearchCells(r),
+      ];
       res.write("\n" + rowValues.map(escapeCSV).join(","));
     }
 

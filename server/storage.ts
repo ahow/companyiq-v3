@@ -3896,6 +3896,10 @@ export async function getLatestSelectableSnapshotPerCompany(
     completedJobs: r.completed_jobs == null ? null : Number(r.completed_jobs),
     failedJobs: r.failed_jobs == null ? null : Number(r.failed_jobs),
     companyJobStatus: r.company_job_status == null ? null : (r.company_job_status as string),
+    // The snapshot-save path only writes an analysis_result_companies row for a
+    // company that completed with a non-empty stored result, so membership
+    // presence already asserts the non-empty-result half of companyResultCounts.
+    hasNonEmptyResult: true as const,
   }));
   const selected = selectLatestSelectablePerCompany(memberships);
   const out = new Map<number, number>();
