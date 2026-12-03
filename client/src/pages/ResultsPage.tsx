@@ -294,6 +294,17 @@ export default function ResultsPage() {
                             PARTIAL
                           </span>
                         )}
+                        {result.batchStatus != null && result.batchStatus !== "completed" && (
+                          <span
+                            className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-gray-100 text-gray-600 border border-gray-200"
+                            title={
+                              `Parent batch was ${result.batchStatus} — this snapshot still shows the companies whose own analysis completed. ` +
+                              `It is not treated as the authoritative full-universe result.`
+                            }
+                          >
+                            {String(result.batchStatus).toUpperCase()}
+                          </span>
+                        )}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-sm text-center">

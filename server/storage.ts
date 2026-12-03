@@ -3871,6 +3871,14 @@ function visibleAnalysisResultsWhere(workspaceId: number, visibleOnly: boolean) 
         schema.analysisResults.batchId,
         db.select({ id: schema.batchRuns.id }).from(schema.batchRuns).where(eq(schema.batchRuns.status, "completed")),
       ),
+      // Canonical per-company rule (lib/results-visibility.ts companyResultCounts):
+      // batch contains ≥1 company whose OWN analysis job completed — admits a
+      // CANCELLED/terminal batch that still produced valid company results, which
+      // then stays VISIBLE and is flagged PARTIAL via getAnalysisResultsMeta.
+      inArray(
+        schema.analysisResults.batchId,
+        db.selectDistinct({ id: schema.analysisJobs.batchId }).from(schema.analysisJobs).where(eq(schema.analysisJobs.status, "completed")),
+      ),
     ),
   );
 }
@@ -3961,10 +3969,15 @@ export async function getAnalysisResultsMeta(workspaceId: number, opts: { visibl
       batchTotalJobs: jobAgg.totalJobs,
       batchCompletedJobs: jobAgg.completedJobs,
       batchFailedJobs: jobAgg.failedJobs,
+      // Parent batch lifecycle status (running | completed | cancelled). NULL for
+      // NULL-batch snapshots. Used by the Results page to label a visible-but-
+      // cancelled snapshot; does NOT by itself hide the row (see the canonical rule).
+      batchStatus: schema.batchRuns.status,
     })
     .from(schema.analysisResults)
     .leftJoin(companyAgg, eq(companyAgg.resultId, schema.analysisResults.id))
     .leftJoin(jobAgg, eq(jobAgg.batchId, schema.analysisResults.batchId))
+    .leftJoin(schema.batchRuns, eq(schema.batchRuns.id, schema.analysisResults.batchId))
     .where(visibleAnalysisResultsWhere(workspaceId, opts.visibleOnly ?? false))
     .orderBy(desc(schema.analysisResults.createdAt));
 
@@ -3981,6 +3994,9 @@ export async function getAnalysisResultsMeta(workspaceId: number, opts: { visibl
       failedJobCount,
       completedCompanyCount: batchCompletedJobs,
       totalCompanyCount: batchTotalJobs,
+      // A known non-'completed' batch (e.g. cancelled) is never full-universe, so it
+      // is flagged PARTIAL even if its job counts happen to look complete.
+      batchStatus: r.batchStatus,
     });
     // Drop the internal raw aggregate alias; expose the derived fields.
     const { arcCompanyCount: _arc, batchFailedJobs: _bf, ...rest } = r;

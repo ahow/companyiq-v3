@@ -1,34 +1,206 @@
 /**
- * Canonical "is this Results snapshot allowed to be DISPLAYED / EXPORTED?" rule,
- * and the latest-per-framework selection built on top of it.
+ * #83 / #89 — Canonical Results visibility / counting rule, SHARED by both PRs.
  *
- * A snapshot row is visible only when ALL hold:
- *   (a) its own acceptance_state is NOT 'rejected', AND
- *   (b) its own acceptance_state is NOT 'recovered' (admin-recovered-from-terminal
- *       snapshots are kept distinguishable and must NOT masquerade as completed),
- *       AND
- *   (c) it is NOT tied to a batch (batch_id IS NULL) OR belongs to a batch whose
- *       batch_runs.status = 'completed'.
+ * This module is BYTE-IDENTICAL in both open branches
+ * (fix/latest-selection-completed-nonrejected and feat/results-exclude-noncompleted)
+ * so whichever PR merges first, the other has no conflict on the rule and there is
+ * exactly ONE definition of "a company result counts".
  *
- * NULL batch_id: a row not tied to any batch cannot be "a snapshot of a
- * non-completed batch" (the thing this filter removes), so it stays visible. In
- * SQL the mirror uses an explicit `batch_id IS NULL` disjunct because
- * `NULL IN (…completed ids…)` evaluates to UNKNOWN and would wrongly drop the row.
+ * ─── THE SINGLE SOURCE OF TRUTH: companyResultCounts(snapshot) ────────────────────
+ * A company result COUNTS (is visible / selectable / included in the company count)
+ * exactly when ALL of:
+ *   (a) its OWN analysis job completed  — companyJobStatus === 'completed'
+ *       (NOT 'failed' / 'cancelled'); AND
+ *   (b) it produced a NON-EMPTY result — hasNonEmptyResult !== false; AND
+ *   (c) it is NOT rejected (acceptance_state !== 'rejected'); AND
+ *   (d) it is NOT recovered (acceptance_state !== 'recovered').
+ * The parent BATCH status does NOT by itself exclude an otherwise-valid company
+ * result: a company whose own job completed with a non-empty result still counts
+ * even when the parent batch was CANCELLED. Conversely a company whose own job
+ * failed/cancelled never counts, even if the batch overall reads 'completed'.
  *
- * This is the pure, identity-agnostic source of truth for the rule. The hot path
- * in server/storage.ts (visibleAnalysisResultsWhere) applies the SAME predicate
- * in SQL for efficiency; this module exists so the rule is independently testable
- * and so any caller selecting "the latest result per framework" over an in-memory
- * list applies exactly the same filter.
+ * Two legacy accommodations keep pre-analysis_jobs data from silently vanishing:
+ *   • a row not tied to any batch (batchId == null — a manual/legacy snapshot)
+ *     counts, since there is no batch universe it could be a partial slice of;
+ *   • a batch-tied row that carries NO per-company job record
+ *     (companyJobStatus == null) falls back to the batch-level genuine-completion
+ *     guard (isGenuinelyCompleteBatch).
  *
- * Why it matters: the snapshot INSERT path does not check batch_runs.status, and
- * the admin recover-results endpoint can rebuild a snapshot for a terminal (e.g.
- * CANCELLED) batch. Such a row is NEWER than the last healthy completed snapshot,
- * so without this filter it would be picked as "latest" and shown/exported.
+ * Everything else in this file is built ON TOP of companyResultCounts:
+ *   • #89 per-company "latest selectable snapshot" selection
+ *     (isSelectableSnapshot → selectLatestSelectablePerCompany), and
+ *   • #83 snapshot-list display/export visibility + full-universe completeness
+ *     flagging (isVisibleResult / isFullUniverseComplete / isPartialBatch).
+ * The SQL hot paths in server/storage.ts mirror these predicates for efficiency;
+ * this module is the pure, identity-agnostic source of truth so the rule is
+ * independently testable and every caller applies exactly the same logic. It
+ * branches only on acceptance / job-completion / batch state — never on any
+ * framework / company / topic id.
  */
 
-/** acceptance_state values that hide a snapshot from display/export. */
+/** acceptance_state values that hide a snapshot from display/export/counting. */
 export const HIDDEN_ACCEPTANCE_STATES = ["rejected", "recovered"] as const;
+
+/** acceptance_state marker written to snapshots rebuilt by the admin
+ *  recover-results endpoint for a terminal, non-completed batch. Kept distinct
+ *  from 'accepted'/'pending' so these rows never masquerade as genuinely
+ *  completed results, and hidden by companyResultCounts / isVisibleResult. */
+export const RECOVERED_ACCEPTANCE_STATE = "recovered";
+
+/** per-company analysis_jobs.status that counts as a genuine completion. */
+const COMPLETED_JOB_STATUS = "completed";
+
+function toTime(v: Date | string): number {
+  return v instanceof Date ? v.getTime() : new Date(v).getTime();
+}
+
+function isHiddenAcceptance(acceptanceState?: string | null): boolean {
+  return (
+    acceptanceState != null &&
+    (HIDDEN_ACCEPTANCE_STATES as readonly string[]).includes(acceptanceState)
+  );
+}
+
+/**
+ * True when a batch genuinely finished every job it was supposed to run —
+ * NOT merely that batch_runs.status says 'completed'. A partial re-run
+ * (completed_jobs < total_jobs, or failed_jobs > 0) returns false here even
+ * though its status column reads 'completed'.
+ */
+export function isGenuinelyCompleteBatch(row: {
+  batchStatus?: string | null;
+  totalJobs?: number | null;
+  completedJobs?: number | null;
+  failedJobs?: number | null;
+}): boolean {
+  if (row.batchStatus !== "completed") return false;
+  if ((row.failedJobs ?? 0) > 0) return false;
+  const total = row.totalJobs ?? 0;
+  const completed = row.completedJobs ?? 0;
+  // A zero-job batch is degenerate; require at least one completed job that
+  // equals the total.
+  if (total <= 0) return false;
+  return completed === total;
+}
+
+/**
+ * The per-company snapshot membership the canonical rule operates on. Every field
+ * is optional except as implied by the rule; callers pass whatever columns they
+ * have and the rule degrades safely (see the legacy accommodations above).
+ */
+export interface CompanyResultSnapshot {
+  /** analysis_results.acceptance_state. */
+  acceptanceState?: string | null;
+  /**
+   * Whether this company produced a non-empty stored result. Only an EXPLICIT
+   * `false` excludes the row; null/undefined means "not asserted" and does not
+   * block (the snapshot-save path only stores membership for companies that
+   * completed with a result, so membership presence already implies non-empty).
+   */
+  hasNonEmptyResult?: boolean | null;
+  /** analysis_results.batch_id (null when not tied to any batch). */
+  batchId?: number | null;
+  /**
+   * this company's OWN per-company job status for this batch
+   * (analysis_jobs.status ∈ {completed, failed, cancelled, ...}). null/undefined
+   * when the row is not tied to a batch, or for legacy batches that predate the
+   * per-company analysis_jobs ledger.
+   */
+  companyJobStatus?: string | null;
+  /** batch_runs.status (null when no batch) — used only for the legacy fallback. */
+  batchStatus?: string | null;
+  /** batch_runs.total_jobs (null when no batch) — legacy fallback only. */
+  totalJobs?: number | null;
+  /** batch_runs.completed_jobs (null when no batch) — legacy fallback only. */
+  completedJobs?: number | null;
+  /** batch_runs.failed_jobs (null when no batch) — legacy fallback only. */
+  failedJobs?: number | null;
+}
+
+/**
+ * THE canonical rule. True when a company result COUNTS — i.e. it is visible,
+ * selectable as that company's latest, and included in a snapshot's company
+ * count. See the module header for the exact statement of the rule.
+ */
+export function companyResultCounts(snapshot: CompanyResultSnapshot): boolean {
+  // (c)+(d) rejected / recovered are never counted.
+  if (isHiddenAcceptance(snapshot.acceptanceState)) return false;
+  // (b) an explicitly empty result never counts.
+  if (snapshot.hasNonEmptyResult === false) return false;
+  // Not tied to any batch → manual/legacy snapshot → counts.
+  if (snapshot.batchId == null) return true;
+  // (a) decide on THIS company's own job outcome when we have it — this is what
+  // lets a company's result count even when the parent batch was cancelled, and
+  // excludes a company whose own job failed even when the batch overall completed.
+  if (snapshot.companyJobStatus != null) {
+    return snapshot.companyJobStatus === COMPLETED_JOB_STATUS;
+  }
+  // Legacy fallback: a batch-tied row with no per-company job record falls back
+  // to the batch-level genuine-completion guard so pre-analysis_jobs data is not
+  // silently hidden.
+  return isGenuinelyCompleteBatch(snapshot);
+}
+
+// ─── #89 — per-company "latest selectable snapshot" selection ─────────────────────
+// Built directly on companyResultCounts: a membership is selectable iff it counts.
+
+/** A snapshot (analysis_results) row joined to its batch's completion counters. */
+export interface SnapshotBatchRow extends CompanyResultSnapshot {
+  /** analysis_results.id */
+  resultId: number;
+  /** analysis_results.created_at */
+  createdAt: Date | string;
+}
+
+/**
+ * #89 — per-company selectability. A thin alias over companyResultCounts: THIS
+ * company's snapshot membership may be surfaced as its visible "latest" exactly
+ * when it counts. (Kept as a named export for the existing call sites/tests.)
+ */
+export function isSelectableSnapshot(row: SnapshotBatchRow): boolean {
+  return companyResultCounts(row);
+}
+
+/** A per-company membership of a snapshot (one row per company in the snapshot). */
+export interface SnapshotMembership extends SnapshotBatchRow {
+  companyId: number;
+}
+
+/**
+ * Given all (company × snapshot) memberships for a framework, return the latest
+ * SELECTABLE snapshot per company (newest created_at wins; ties broken by the
+ * larger resultId). Memberships whose snapshot fails isSelectableSnapshot are
+ * ignored entirely, so a partial or rejected snapshot can never become a
+ * company's visible latest even if it is the newest one containing that company.
+ */
+export function selectLatestSelectablePerCompany<T extends SnapshotMembership>(
+  rows: T[],
+): Map<number, T> {
+  const latest = new Map<number, T>();
+  for (const row of rows) {
+    if (!isSelectableSnapshot(row)) continue;
+    const current = latest.get(row.companyId);
+    if (
+      !current ||
+      toTime(row.createdAt) > toTime(current.createdAt) ||
+      (toTime(row.createdAt) === toTime(current.createdAt) && row.resultId > current.resultId)
+    ) {
+      latest.set(row.companyId, row);
+    }
+  }
+  return latest;
+}
+
+// ─── #83 — snapshot-list DISPLAY/EXPORT visibility ────────────────────────────────
+//
+// isVisibleResult answers a DIFFERENT question from companyResultCounts: "should
+// this snapshot ROW appear in the Results list at all?" (as opposed to "does an
+// individual company's result count?"). A snapshot is shown when it is not
+// rejected/recovered AND either its batch completed OR — the #83/#89 unification —
+// it carries at least one COUNTING company result (hasCountingCompany), i.e. a
+// cancelled batch that still produced valid company results stays VISIBLE (and is
+// then flagged PARTIAL + labelled cancelled by the caller). hasCountingCompany is
+// computed by the caller via companyResultCounts, so "counts" has one definition.
 
 export interface ResultVisibilityRow {
   /** acceptance_state of the analysis_results row itself. */
@@ -37,29 +209,35 @@ export interface ResultVisibilityRow {
   batchId?: number | null;
   /** status of the batch_runs row this snapshot belongs to (null when no batch). */
   batchStatus?: string | null;
+  /**
+   * #83/#89 — whether this snapshot contains at least one company result that
+   * COUNTS per companyResultCounts. When true, the row is shown even if its batch
+   * did not complete (e.g. a cancelled batch with valid company results). Only an
+   * explicit `true` admits a non-completed batch; null/undefined keeps the prior
+   * batch-completed-only behaviour.
+   */
+  hasCountingCompany?: boolean | null;
 }
 
 /**
- * True when a snapshot may be shown/exported:
+ * True when a snapshot may be shown/exported in the Results list:
  *   acceptance_state ∉ {rejected, recovered}, AND
- *   (batch_id IS NULL  OR  its batch completed).
+ *   (batch_id IS NULL  OR  its batch completed  OR  it carries ≥1 counting company).
  */
 export function isVisibleResult(row: ResultVisibilityRow): boolean {
-  if (row.acceptanceState != null && (HIDDEN_ACCEPTANCE_STATES as readonly string[]).includes(row.acceptanceState)) {
-    return false;
-  }
+  if (isHiddenAcceptance(row.acceptanceState)) return false;
   // Not tied to any batch → cannot be a non-completed-batch snapshot → visible.
   if (row.batchId === null) return true;
-  return row.batchStatus === "completed";
+  if (row.batchStatus === "completed") return true;
+  // #83/#89: a non-completed (e.g. cancelled) batch is still visible when it holds
+  // at least one counting company result — it is kept, then flagged PARTIAL.
+  if (row.hasCountingCompany === true) return true;
+  return false;
 }
 
 export interface FrameworkResultRow extends ResultVisibilityRow {
   frameworkId: number;
   createdAt: Date | string;
-}
-
-function toTime(v: Date | string): number {
-  return v instanceof Date ? v.getTime() : new Date(v).getTime();
 }
 
 /**
@@ -80,19 +258,13 @@ export function selectLatestVisiblePerFramework<T extends FrameworkResultRow>(ro
   return [...latest.values()];
 }
 
-/** acceptance_state marker written to snapshots rebuilt by the admin
- *  recover-results endpoint for a terminal, non-completed batch. Kept distinct
- *  from 'accepted'/'pending' so these rows never masquerade as genuinely
- *  completed results, and hidden by isVisibleResult above. */
-export const RECOVERED_ACCEPTANCE_STATE = "recovered";
-
-// ─── Full-universe completeness (#83) ────────────────────────────────────────────
+// ─── #83 — Full-universe completeness ─────────────────────────────────────────────
 //
-// A snapshot can be VISIBLE (passes isVisibleResult — its batch_runs.status is
-// 'completed' and it isn't rejected/recovered) yet still NOT be a trustworthy
-// result for the whole universe, because:
+// A snapshot can be VISIBLE yet still NOT be a trustworthy result for the whole
+// universe, because:
 //   • its batch finished with FAILED jobs (some companies never scored), or
-//   • fewer companies actually completed than the batch intended to score.
+//   • fewer companies actually completed than the batch intended to score, or
+//   • its batch did not genuinely complete at all (e.g. cancelled).
 // batch_runs.status='completed' only means the run loop terminated — it does NOT
 // guarantee every company succeeded. So "visible" and "full-universe complete"
 // are two different questions; this predicate answers the second one.
@@ -110,11 +282,15 @@ export interface CompletenessRow {
   completedCompanyCount?: number | null;
   /** total analysis_jobs enqueued for this batch (the intended universe size). */
   totalCompanyCount?: number | null;
+  /** batch_runs.status (optional) — a non-'completed' batch is never full-universe. */
+  batchStatus?: string | null;
 }
 
 /**
  * True when a snapshot genuinely covers its full intended universe:
  *   • it has a batch, AND
+ *   • that batch's status is 'completed' (when known — a cancelled/running batch
+ *     is never full-universe), AND
  *   • that batch had ZERO failed jobs, AND
  *   • the number of companies that COMPLETED is not less than the batch's
  *     intended total (no coverage shortfall).
@@ -131,6 +307,9 @@ export interface CompletenessRow {
  */
 export function isFullUniverseComplete(row: CompletenessRow): boolean {
   if (row.batchId == null) return true; // not a batch-universe result
+  // A batch whose status is known and not 'completed' (e.g. cancelled/running) is
+  // never the authoritative full-universe result.
+  if (row.batchStatus != null && row.batchStatus !== "completed") return false;
   if ((row.failedJobCount ?? 0) > 0) return false; // failed jobs → partial
   const total = row.totalCompanyCount ?? 0;
   const completed = row.completedCompanyCount ?? 0;

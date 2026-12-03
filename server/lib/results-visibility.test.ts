@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isVisibleResult, selectLatestVisiblePerFramework, isTerminalNonCompletedStatus, RECOVERED_ACCEPTANCE_STATE, isFullUniverseComplete, isPartialBatch } from "./results-visibility.js";
+import { isVisibleResult, selectLatestVisiblePerFramework, isTerminalNonCompletedStatus, RECOVERED_ACCEPTANCE_STATE, isFullUniverseComplete, isPartialBatch, companyResultCounts } from "./results-visibility.js";
 
 const FW = 21;
 
@@ -138,4 +138,72 @@ test("unknown total (0/undefined) alone is NOT a shortfall; only failures flag i
   assert.equal(isFullUniverseComplete({ batchId: 5, failedJobCount: 0, completedCompanyCount: 10, totalCompanyCount: 0 }), true);
   assert.equal(isFullUniverseComplete({ batchId: 5, failedJobCount: 0 }), true);
   assert.equal(isFullUniverseComplete({ batchId: 5, failedJobCount: 2 }), false);
+});
+
+// ─── #83/#89 unification — canonical companyResultCounts + counting-aware visibility ──
+// These prove the snapshot list routes its visibility/partial flagging through the
+// SAME predicate #89 uses for selection, so a CANCELLED batch that produced valid
+// company results stays VISIBLE (flagged), while rejected/recovered stay hidden.
+
+test("companyResultCounts: cancelled batch, own job completed, non-empty → COUNTS", () => {
+  assert.equal(
+    companyResultCounts({ acceptanceState: "pending", batchId: 2760, companyJobStatus: "completed", hasNonEmptyResult: true, batchStatus: "cancelled" }),
+    true,
+    "a company whose own job completed counts even when the parent batch was cancelled",
+  );
+});
+
+test("companyResultCounts: cancelled batch, own job failed → does NOT count", () => {
+  assert.equal(
+    companyResultCounts({ acceptanceState: "pending", batchId: 2760, companyJobStatus: "failed", hasNonEmptyResult: true, batchStatus: "cancelled" }),
+    false,
+  );
+});
+
+test("companyResultCounts: completed batch but own job failed → does NOT count", () => {
+  assert.equal(
+    companyResultCounts({ acceptanceState: "pending", batchId: 2800, companyJobStatus: "failed", hasNonEmptyResult: true, batchStatus: "completed" }),
+    false,
+    "the parent batch completing does not rescue a company whose own job failed",
+  );
+});
+
+test("companyResultCounts: rejected / recovered never count even with a completed own job", () => {
+  assert.equal(companyResultCounts({ acceptanceState: "rejected", batchId: 2760, companyJobStatus: "completed", hasNonEmptyResult: true }), false);
+  assert.equal(companyResultCounts({ acceptanceState: "recovered", batchId: 2760, companyJobStatus: "completed", hasNonEmptyResult: true }), false);
+});
+
+test("companyResultCounts: explicitly empty result never counts", () => {
+  assert.equal(companyResultCounts({ acceptanceState: "pending", batchId: 2760, companyJobStatus: "completed", hasNonEmptyResult: false }), false);
+});
+
+test("companyResultCounts: NULL-batch (manual/legacy) snapshot counts", () => {
+  assert.equal(companyResultCounts({ acceptanceState: "pending", batchId: null, hasNonEmptyResult: true }), true);
+});
+
+test("isVisibleResult: cancelled batch WITH a counting company → VISIBLE (then flagged)", () => {
+  assert.equal(
+    isVisibleResult({ acceptanceState: "pending", batchId: 2760, batchStatus: "cancelled", hasCountingCompany: true }),
+    true,
+    "cancelled batch with valid company results stays in the list",
+  );
+});
+
+test("isVisibleResult: cancelled batch with NO counting company → hidden", () => {
+  assert.equal(isVisibleResult({ acceptanceState: "pending", batchId: 2760, batchStatus: "cancelled", hasCountingCompany: false }), false);
+  // null/undefined hasCountingCompany preserves the prior batch-completed-only behaviour
+  assert.equal(isVisibleResult({ acceptanceState: "pending", batchId: 2760, batchStatus: "cancelled" }), false);
+});
+
+test("isVisibleResult: rejected/recovered hidden regardless of counting company", () => {
+  assert.equal(isVisibleResult({ acceptanceState: "rejected", batchId: 2760, batchStatus: "cancelled", hasCountingCompany: true }), false);
+  assert.equal(isVisibleResult({ acceptanceState: "recovered", batchId: 2760, batchStatus: "cancelled", hasCountingCompany: true }), false);
+});
+
+test("cancelled batch with valid results is VISIBLE but NOT full-universe-complete (flagged PARTIAL)", () => {
+  // visible via the counting company…
+  assert.equal(isVisibleResult({ acceptanceState: "pending", batchId: 2760, batchStatus: "cancelled", hasCountingCompany: true }), true);
+  // …but excluded from the authoritative full-universe selection, so it is flagged PARTIAL.
+  assert.equal(isFullUniverseComplete({ batchId: 2760, batchStatus: "cancelled", failedJobCount: 0, completedCompanyCount: 49, totalCompanyCount: 49 }), false);
+  assert.equal(isPartialBatch({ batchId: 2760, batchStatus: "cancelled", failedJobCount: 0, completedCompanyCount: 49, totalCompanyCount: 49 }), true);
 });
