@@ -8,6 +8,7 @@ import { buildRunKey, computeProgressSnapshot, deploymentFingerprintFromEnvironm
 import { promoteHardeningFields } from "./lib/framework-v2/promote-hardening-fields.js";
 import { registrableDomainOf, classifySuggestedBucket, type SuggestedBucket } from "./lib/provenance.js";
 import { diagTags, getDiagContext } from "./lib/diag-context.js";
+import { isPartialBatch } from "./lib/results-visibility.js";
 import { restoreCompanyToLastCompleted, INTERMEDIATE_STATUSES } from "./lib/restore-completed.js";
 import { frozenCorpusContentHashReuse, frameworkScopeConfigEnrichEnabled, frozenCorpusFrameworkScopedEnabled } from "./lib/scoring-fix-flags.js";
 import { enrichFrameworkScopeConfig } from "./lib/framework-scope-config.js";
@@ -3903,7 +3904,48 @@ export async function markAnalysisResultsRecovered(batchId: number, workspaceId:
 // Results page loads fast and reliably regardless of how large any single saved
 // snapshot is. The full results_data is fetched on demand via getAnalysisResultById.
 export async function getAnalysisResultsMeta(workspaceId: number, opts: { visibleOnly?: boolean } = {}) {
-  return db
+  // (#83) Each row additionally carries:
+  //   • companyCount    — the ACTUAL number of companies in the snapshot, counted
+  //                       from analysis_result_companies (the per-company detail
+  //                       rows). Falls back to the stored companiesCount for legacy
+  //                       snapshots that have no detail rows. companiesCount is kept.
+  //   • failedJobCount  — analysis_jobs with status='failed' for the snapshot's
+  //                       batch_id (0 when batch_id IS NULL). Same 'failed' status
+  //                       definition as computeProgressSnapshot/getBatchProgress.
+  //   • isPartial       — true when the snapshot does NOT cover its full intended
+  //                       universe (failed jobs, or completed < intended total),
+  //                       even if batch_runs.status='completed'. Such a snapshot
+  //                       stays VISIBLE but must not pass as the authoritative
+  //                       full-universe result (see lib/results-visibility.ts).
+  //   • batchTotalJobs / batchCompletedJobs — the counts behind isPartial.
+  //
+  // Done with two aggregate subqueries + LEFT JOINs (keyed by result_id and by
+  // batch_id), NOT an N+1 per-row query.
+
+  // Per-batch job aggregate (reuses the exact completed/failed status definitions
+  // used by computeProgressSnapshot in lib/reliability.ts).
+  const jobAgg = db
+    .select({
+      batchId: schema.analysisJobs.batchId,
+      totalJobs: sql<number>`count(*)::int`.as("agg_total_jobs"),
+      completedJobs: sql<number>`count(*) filter (where ${schema.analysisJobs.status} = 'completed')::int`.as("agg_completed_jobs"),
+      failedJobs: sql<number>`count(*) filter (where ${schema.analysisJobs.status} = 'failed')::int`.as("agg_failed_jobs"),
+    })
+    .from(schema.analysisJobs)
+    .groupBy(schema.analysisJobs.batchId)
+    .as("job_agg");
+
+  // Per-snapshot actual company membership (accurate count from detail rows).
+  const companyAgg = db
+    .select({
+      resultId: schema.analysisResultCompanies.resultId,
+      companyCount: sql<number>`count(*)::int`.as("agg_company_count"),
+    })
+    .from(schema.analysisResultCompanies)
+    .groupBy(schema.analysisResultCompanies.resultId)
+    .as("company_agg");
+
+  const rows = await db
     .select({
       id: schema.analysisResults.id,
       workspaceId: schema.analysisResults.workspaceId,
@@ -3915,10 +3957,35 @@ export async function getAnalysisResultsMeta(workspaceId: number, opts: { visibl
       averageScore: schema.analysisResults.averageScore,
       shareToken: schema.analysisResults.shareToken,
       createdAt: schema.analysisResults.createdAt,
+      arcCompanyCount: companyAgg.companyCount,
+      batchTotalJobs: jobAgg.totalJobs,
+      batchCompletedJobs: jobAgg.completedJobs,
+      batchFailedJobs: jobAgg.failedJobs,
     })
     .from(schema.analysisResults)
+    .leftJoin(companyAgg, eq(companyAgg.resultId, schema.analysisResults.id))
+    .leftJoin(jobAgg, eq(jobAgg.batchId, schema.analysisResults.batchId))
     .where(visibleAnalysisResultsWhere(workspaceId, opts.visibleOnly ?? false))
     .orderBy(desc(schema.analysisResults.createdAt));
+
+  return rows.map((r) => {
+    // failed-job count is meaningless for a NULL-batch snapshot → 0.
+    const failedJobCount = r.batchId == null ? 0 : (r.batchFailedJobs ?? 0);
+    const batchTotalJobs = r.batchId == null ? null : (r.batchTotalJobs ?? 0);
+    const batchCompletedJobs = r.batchId == null ? null : (r.batchCompletedJobs ?? 0);
+    // Prefer the accurate per-snapshot membership count; fall back to the stored
+    // companiesCount for legacy snapshots without detail rows.
+    const companyCount = (r.arcCompanyCount ?? 0) > 0 ? r.arcCompanyCount : r.companiesCount;
+    const isPartial = isPartialBatch({
+      batchId: r.batchId,
+      failedJobCount,
+      completedCompanyCount: batchCompletedJobs,
+      totalCompanyCount: batchTotalJobs,
+    });
+    // Drop the internal raw aggregate alias; expose the derived fields.
+    const { arcCompanyCount: _arc, batchFailedJobs: _bf, ...rest } = r;
+    return { ...rest, companyCount, companiesCount: r.companiesCount, failedJobCount, batchTotalJobs, batchCompletedJobs, isPartial };
+  });
 }
 
 // Full single result including results_data, fetched on demand (e.g. CSV export).

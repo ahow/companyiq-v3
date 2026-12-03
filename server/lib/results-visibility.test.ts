@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isVisibleResult, selectLatestVisiblePerFramework, isTerminalNonCompletedStatus, RECOVERED_ACCEPTANCE_STATE } from "./results-visibility.js";
+import { isVisibleResult, selectLatestVisiblePerFramework, isTerminalNonCompletedStatus, RECOVERED_ACCEPTANCE_STATE, isFullUniverseComplete, isPartialBatch } from "./results-visibility.js";
 
 const FW = 21;
 
@@ -97,4 +97,45 @@ test("isTerminalNonCompletedStatus: completed=false; cancelled/failed/null=true"
   assert.equal(isTerminalNonCompletedStatus("failed"), true);
   assert.equal(isTerminalNonCompletedStatus(null), true);
   assert.equal(isTerminalNonCompletedStatus(undefined), true);
+});
+
+// ── #83 full-universe completeness predicate ─────────────────────────────────────
+// A VISIBLE snapshot (completed batch, not rejected) can still be PARTIAL: it must
+// not pass as the authoritative full-universe result when its batch had failed jobs
+// or did not cover every intended company.
+
+test("failed-job>0 → partial, even when the batch_runs.status was completed", () => {
+  const row = { batchId: 2779, failedJobCount: 3, completedCompanyCount: 33, totalCompanyCount: 36 };
+  assert.equal(isFullUniverseComplete(row), false);
+  assert.equal(isPartialBatch(row), true);
+});
+
+test("incomplete coverage (completed < intended total) → partial, even with zero failures", () => {
+  const row = { batchId: 2537, failedJobCount: 0, completedCompanyCount: 9, totalCompanyCount: 13 };
+  assert.equal(isFullUniverseComplete(row), false);
+  assert.equal(isPartialBatch(row), true);
+});
+
+test("clean completed batch (0 failed, completed == total) → full universe, not partial", () => {
+  const row = { batchId: 2785, failedJobCount: 0, completedCompanyCount: 36, totalCompanyCount: 36 };
+  assert.equal(isFullUniverseComplete(row), true);
+  assert.equal(isPartialBatch(row), false);
+});
+
+test("completed can exceed total (retries/reconcile) → still full, not partial", () => {
+  const row = { batchId: 2790, failedJobCount: 0, completedCompanyCount: 37, totalCompanyCount: 36 };
+  assert.equal(isFullUniverseComplete(row), true);
+});
+
+test("NULL-batch row → treated as complete (not a partial batch), handled without throwing", () => {
+  assert.equal(isFullUniverseComplete({ batchId: null, failedJobCount: 0 }), true);
+  assert.equal(isPartialBatch({ batchId: null, failedJobCount: 0 }), false);
+  // undefined batchId behaves like null
+  assert.equal(isFullUniverseComplete({ failedJobCount: 0 }), true);
+});
+
+test("unknown total (0/undefined) alone is NOT a shortfall; only failures flag it", () => {
+  assert.equal(isFullUniverseComplete({ batchId: 5, failedJobCount: 0, completedCompanyCount: 10, totalCompanyCount: 0 }), true);
+  assert.equal(isFullUniverseComplete({ batchId: 5, failedJobCount: 0 }), true);
+  assert.equal(isFullUniverseComplete({ batchId: 5, failedJobCount: 2 }), false);
 });

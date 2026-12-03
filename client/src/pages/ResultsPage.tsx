@@ -249,6 +249,7 @@ export default function ResultsPage() {
                 <th className="text-left px-4 py-3 text-xs font-medium text-gray-500 uppercase">Framework Template</th>
                 <th className="text-left px-4 py-3 text-xs font-medium text-gray-500 uppercase">Company List</th>
                 <th className="text-center px-4 py-3 text-xs font-medium text-gray-500 uppercase">Companies</th>
+                <th className="text-center px-4 py-3 text-xs font-medium text-gray-500 uppercase">Failed</th>
                 <th className="text-center px-4 py-3 text-xs font-medium text-gray-500 uppercase">Avg Score</th>
                 <th className="text-center px-4 py-3 text-xs font-medium text-gray-500 uppercase">Date</th>
                 <th className="text-center px-4 py-3 text-xs font-medium text-gray-500 uppercase">Time</th>
@@ -276,7 +277,36 @@ export default function ResultsPage() {
                       {result.listName || getListName(result)}
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-700 text-center">
-                      {result.companiesCount}
+                      <span className="inline-flex items-center gap-1.5">
+                        {result.companyCount ?? result.companiesCount}
+                        {result.isPartial && (
+                          <span
+                            className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200"
+                            title={
+                              `Partial result — does not cover the full universe` +
+                              (result.batchTotalJobs != null
+                                ? ` (${result.batchCompletedJobs ?? 0}/${result.batchTotalJobs} companies completed` +
+                                  (result.failedJobCount > 0 ? `, ${result.failedJobCount} failed` : "") + ")"
+                                : "") +
+                              `. Shown for reference; not treated as the authoritative full-universe result.`
+                            }
+                          >
+                            PARTIAL
+                          </span>
+                        )}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-sm text-center">
+                      {result.failedJobCount > 0 ? (
+                        <span
+                          className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700 border border-red-200"
+                          title={`${result.failedJobCount} analysis job(s) failed in this snapshot's batch`}
+                        >
+                          {result.failedJobCount}
+                        </span>
+                      ) : (
+                        <span className="text-gray-400 text-sm">0</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-center">
                       <span className={`text-sm font-bold ${getScoreColor(avgScore)}`}>

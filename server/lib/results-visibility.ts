@@ -86,6 +86,64 @@ export function selectLatestVisiblePerFramework<T extends FrameworkResultRow>(ro
  *  completed results, and hidden by isVisibleResult above. */
 export const RECOVERED_ACCEPTANCE_STATE = "recovered";
 
+// ─── Full-universe completeness (#83) ────────────────────────────────────────────
+//
+// A snapshot can be VISIBLE (passes isVisibleResult — its batch_runs.status is
+// 'completed' and it isn't rejected/recovered) yet still NOT be a trustworthy
+// result for the whole universe, because:
+//   • its batch finished with FAILED jobs (some companies never scored), or
+//   • fewer companies actually completed than the batch intended to score.
+// batch_runs.status='completed' only means the run loop terminated — it does NOT
+// guarantee every company succeeded. So "visible" and "full-universe complete"
+// are two different questions; this predicate answers the second one.
+//
+// The counts come from analysis_jobs aggregated by batch_id, using the SAME
+// job-status definitions as computeProgressSnapshot (completed / failed), so the
+// completeness view here matches the live batch-progress view exactly.
+
+export interface CompletenessRow {
+  /** batch_id of the analysis_results row (null when not tied to any batch). */
+  batchId?: number | null;
+  /** count of analysis_jobs with status='failed' for this batch (0 when no batch). */
+  failedJobCount?: number | null;
+  /** count of analysis_jobs with status='completed' for this batch. */
+  completedCompanyCount?: number | null;
+  /** total analysis_jobs enqueued for this batch (the intended universe size). */
+  totalCompanyCount?: number | null;
+}
+
+/**
+ * True when a snapshot genuinely covers its full intended universe:
+ *   • it has a batch, AND
+ *   • that batch had ZERO failed jobs, AND
+ *   • the number of companies that COMPLETED is not less than the batch's
+ *     intended total (no coverage shortfall).
+ *
+ * NULL-batch rows: a snapshot not tied to any batch is an ad-hoc/standalone
+ * result, not a "partial batch" — there is no batch universe to fall short of, so
+ * it is treated as complete (never flagged partial). It remains visible via
+ * isVisibleResult.
+ *
+ * A total of 0/unknown (e.g. aggregates unavailable) is not treated as a
+ * shortfall on its own — only a KNOWN total greater than the completed count is.
+ * Combined with the failed-jobs check, a clean completed batch returns true and
+ * any batch that lost companies to failure or never finished returns false.
+ */
+export function isFullUniverseComplete(row: CompletenessRow): boolean {
+  if (row.batchId == null) return true; // not a batch-universe result
+  if ((row.failedJobCount ?? 0) > 0) return false; // failed jobs → partial
+  const total = row.totalCompanyCount ?? 0;
+  const completed = row.completedCompanyCount ?? 0;
+  if (total > 0 && completed < total) return false; // coverage shortfall → partial
+  return true;
+}
+
+/** Convenience inverse of isFullUniverseComplete: true when the snapshot must NOT
+ *  pass as the authoritative full-universe result (still visible, just flagged). */
+export function isPartialBatch(row: CompletenessRow): boolean {
+  return !isFullUniverseComplete(row);
+}
+
 /**
  * True when a batch_runs.status is terminal but NOT a legitimate completion —
  * i.e. a snapshot rebuilt by admin recover-results for such a batch should be
