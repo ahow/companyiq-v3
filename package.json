@@ -8,6 +8,8 @@
     "build": "npm run build:client && npm run build:server",
     "start": "tsx server/index.ts",
     "db:push": "drizzle-kit push",
+    "monitor:deploy-drift": "tsx server/scripts/deploy-drift-monitor.ts",
+    "test:deploy-drift": "node --import tsx --test server/lib/deploy-drift.test.ts",
     "phase2:select": "tsx server/scripts/phase2_gate_cli.ts select --out server/data/phase2-holdout/holdout-manifest.json --template server/data/phase2-holdout/labels.template.json",
     "phase2:gate": "tsx server/scripts/phase2_gate_cli.ts gate --manifest server/data/phase2-holdout/holdout-manifest.json --labels server/data/phase2-holdout/labels.template.json",
     "phase2:suggest": "tsx server/scripts/phase2_gate_cli.ts suggest --labels server/data/phase2-holdout/labels.template.json",
