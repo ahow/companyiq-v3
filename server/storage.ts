@@ -1,5 +1,5 @@
 import { db } from "./db.js";
-import { eq, and, sql, desc, asc, inArray, isNull } from "drizzle-orm";
+import { eq, ne, and, or, sql, desc, asc, inArray, notInArray, isNull } from "drizzle-orm";
 import * as schema from "../shared/schema.js";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
@@ -8,6 +8,7 @@ import { buildRunKey, computeProgressSnapshot, deploymentFingerprintFromEnvironm
 import { promoteHardeningFields } from "./lib/framework-v2/promote-hardening-fields.js";
 import { registrableDomainOf, classifySuggestedBucket, type SuggestedBucket } from "./lib/provenance.js";
 import { diagTags, getDiagContext } from "./lib/diag-context.js";
+import { isPartialBatch } from "./lib/results-visibility.js";
 import { restoreCompanyToLastCompleted, INTERMEDIATE_STATUSES } from "./lib/restore-completed.js";
 import { frozenCorpusContentHashReuse, frameworkScopeConfigEnrichEnabled, frozenCorpusFrameworkScopedEnabled } from "./lib/scoring-fix-flags.js";
 import { enrichFrameworkScopeConfig } from "./lib/framework-scope-config.js";
@@ -3821,15 +3822,138 @@ export async function saveAnalysisResults(data: {
   }
 }
 
-export async function getAnalysisResults(workspaceId: number) {
-  return db.select().from(schema.analysisResults).where(eq(schema.analysisResults.workspaceId, workspaceId)).orderBy(desc(schema.analysisResults.createdAt));
+// Display/export visibility predicate for Results snapshots.
+//
+// When `visibleOnly` is requested, a snapshot is eligible to be shown (and so to
+// be picked as the "latest" for its framework by the Results page / exports) only
+// when ALL hold:
+//   (a) its own acceptance_state is NOT 'rejected', AND
+//   (b) its own acceptance_state is NOT 'recovered' (admin-recovered-from-terminal
+//       snapshots are kept distinguishable and are NOT surfaced as if genuinely
+//       completed — see the recover-results endpoint), AND
+//   (c) it is either not tied to any batch (batch_id IS NULL) OR belongs to a
+//       batch_runs row whose status = 'completed'.
+// This excludes snapshots written for a batch that never legitimately completed —
+// e.g. a CANCELLED batch whose snapshot was later rebuilt via the admin
+// recover-results path (the INSERT path does not check batch_runs.status, so such
+// rows do land in analysis_results; see batch 2270 → results 864/869).
+//
+// NULL batch_id semantics: a row with batch_id IS NULL is NOT tied to any batch,
+// so it cannot be "a snapshot of a non-completed batch" — the exact thing this
+// filter removes. It is therefore kept VISIBLE (legacy / manually-created
+// snapshots must not silently vanish). NOTE: a plain `inArray(batch_id, …)`
+// compiles to `batch_id IN (…)`, and SQL evaluates `NULL IN (…)` as UNKNOWN →
+// the row is dropped. We add an explicit `batch_id IS NULL` disjunct so such
+// rows survive. (Current prod has 0 NULL-batch_id rows and the column is NOT
+// NULL, so this is a latent-correctness / defensive guard, not a live row-count
+// change — but it keeps the predicate correct for legacy/other environments and
+// any future nullable state.)
+//
+// The filter is OPT-IN (default off) so it changes ONLY the display/export
+// selection. Internal callers (worker.ts saveBatchSnapshot idempotency check,
+// index.ts snapshot self-heal) must still see ALL rows — including cancelled-batch
+// rows — or their "does a snapshot already exist for this batch?" guard would
+// mis-fire and re-insert duplicates. Backward-compatible: with visibleOnly=false
+// the WHERE is exactly the original workspace filter.
+function visibleAnalysisResultsWhere(workspaceId: number, visibleOnly: boolean) {
+  const base = eq(schema.analysisResults.workspaceId, workspaceId);
+  if (!visibleOnly) return base;
+  return and(
+    base,
+    // Hide operator/QA-rejected AND admin-recovered-from-terminal snapshots.
+    notInArray(schema.analysisResults.acceptanceState, ["rejected", "recovered"]),
+    // Keep NULL-batch_id rows (not tied to any batch) visible; otherwise require a
+    // completed batch. `NULL IN (…)` is UNKNOWN in SQL, so the explicit isNull
+    // disjunct is required or NULL-batch rows would be wrongly dropped.
+    or(
+      isNull(schema.analysisResults.batchId),
+      inArray(
+        schema.analysisResults.batchId,
+        db.select({ id: schema.batchRuns.id }).from(schema.batchRuns).where(eq(schema.batchRuns.status, "completed")),
+      ),
+      // Canonical per-company rule (lib/results-visibility.ts companyResultCounts):
+      // batch contains ≥1 company whose OWN analysis job completed — admits a
+      // CANCELLED/terminal batch that still produced valid company results, which
+      // then stays VISIBLE and is flagged PARTIAL via getAnalysisResultsMeta.
+      inArray(
+        schema.analysisResults.batchId,
+        db.selectDistinct({ id: schema.analysisJobs.batchId }).from(schema.analysisJobs).where(eq(schema.analysisJobs.status, "completed")),
+      ),
+    ),
+  );
+}
+
+export async function getAnalysisResults(workspaceId: number, opts: { visibleOnly?: boolean } = {}) {
+  return db.select().from(schema.analysisResults).where(visibleAnalysisResultsWhere(workspaceId, opts.visibleOnly ?? false)).orderBy(desc(schema.analysisResults.createdAt));
+}
+
+// Mark the analysis_results snapshot(s) of a given batch as 'recovered' — used by
+// the admin recover-results endpoint when it rebuilds the snapshot of a terminal,
+// non-completed (e.g. CANCELLED) batch. The marker keeps these rows distinguishable
+// from genuinely completed results and (via visibleAnalysisResultsWhere) hidden
+// from the default display/export selection. Accepted immutable snapshots are left
+// alone so a deliberately accepted result is never silently demoted. Returns the
+// number of rows updated.
+export async function markAnalysisResultsRecovered(batchId: number, workspaceId: number): Promise<number> {
+  // Raw SQL (mirrors the accept/reject update sites) to sidestep the drizzle
+  // .set() typing quirk affecting analysis_results in this codebase.
+  const r = await db.execute(sql`
+    UPDATE analysis_results
+       SET acceptance_state = 'recovered'
+     WHERE batch_id = ${batchId}
+       AND workspace_id = ${workspaceId}
+       AND acceptance_state <> 'accepted'
+    RETURNING id
+  `);
+  return (r.rows as any[]).length;
 }
 
 // Metadata-only list (excludes the potentially huge results_data JSONB) so the
 // Results page loads fast and reliably regardless of how large any single saved
 // snapshot is. The full results_data is fetched on demand via getAnalysisResultById.
-export async function getAnalysisResultsMeta(workspaceId: number) {
-  return db
+export async function getAnalysisResultsMeta(workspaceId: number, opts: { visibleOnly?: boolean } = {}) {
+  // (#83) Each row additionally carries:
+  //   • companyCount    — the ACTUAL number of companies in the snapshot, counted
+  //                       from analysis_result_companies (the per-company detail
+  //                       rows). Falls back to the stored companiesCount for legacy
+  //                       snapshots that have no detail rows. companiesCount is kept.
+  //   • failedJobCount  — analysis_jobs with status='failed' for the snapshot's
+  //                       batch_id (0 when batch_id IS NULL). Same 'failed' status
+  //                       definition as computeProgressSnapshot/getBatchProgress.
+  //   • isPartial       — true when the snapshot does NOT cover its full intended
+  //                       universe (failed jobs, or completed < intended total),
+  //                       even if batch_runs.status='completed'. Such a snapshot
+  //                       stays VISIBLE but must not pass as the authoritative
+  //                       full-universe result (see lib/results-visibility.ts).
+  //   • batchTotalJobs / batchCompletedJobs — the counts behind isPartial.
+  //
+  // Done with two aggregate subqueries + LEFT JOINs (keyed by result_id and by
+  // batch_id), NOT an N+1 per-row query.
+
+  // Per-batch job aggregate (reuses the exact completed/failed status definitions
+  // used by computeProgressSnapshot in lib/reliability.ts).
+  const jobAgg = db
+    .select({
+      batchId: schema.analysisJobs.batchId,
+      totalJobs: sql<number>`count(*)::int`.as("agg_total_jobs"),
+      completedJobs: sql<number>`count(*) filter (where ${schema.analysisJobs.status} = 'completed')::int`.as("agg_completed_jobs"),
+      failedJobs: sql<number>`count(*) filter (where ${schema.analysisJobs.status} = 'failed')::int`.as("agg_failed_jobs"),
+    })
+    .from(schema.analysisJobs)
+    .groupBy(schema.analysisJobs.batchId)
+    .as("job_agg");
+
+  // Per-snapshot actual company membership (accurate count from detail rows).
+  const companyAgg = db
+    .select({
+      resultId: schema.analysisResultCompanies.resultId,
+      companyCount: sql<number>`count(*)::int`.as("agg_company_count"),
+    })
+    .from(schema.analysisResultCompanies)
+    .groupBy(schema.analysisResultCompanies.resultId)
+    .as("company_agg");
+
+  const rows = await db
     .select({
       id: schema.analysisResults.id,
       workspaceId: schema.analysisResults.workspaceId,
@@ -3841,10 +3965,43 @@ export async function getAnalysisResultsMeta(workspaceId: number) {
       averageScore: schema.analysisResults.averageScore,
       shareToken: schema.analysisResults.shareToken,
       createdAt: schema.analysisResults.createdAt,
+      arcCompanyCount: companyAgg.companyCount,
+      batchTotalJobs: jobAgg.totalJobs,
+      batchCompletedJobs: jobAgg.completedJobs,
+      batchFailedJobs: jobAgg.failedJobs,
+      // Parent batch lifecycle status (running | completed | cancelled). NULL for
+      // NULL-batch snapshots. Used by the Results page to label a visible-but-
+      // cancelled snapshot; does NOT by itself hide the row (see the canonical rule).
+      batchStatus: schema.batchRuns.status,
     })
     .from(schema.analysisResults)
-    .where(eq(schema.analysisResults.workspaceId, workspaceId))
+    .leftJoin(companyAgg, eq(companyAgg.resultId, schema.analysisResults.id))
+    .leftJoin(jobAgg, eq(jobAgg.batchId, schema.analysisResults.batchId))
+    .leftJoin(schema.batchRuns, eq(schema.batchRuns.id, schema.analysisResults.batchId))
+    .where(visibleAnalysisResultsWhere(workspaceId, opts.visibleOnly ?? false))
     .orderBy(desc(schema.analysisResults.createdAt));
+
+  return rows.map((r) => {
+    // failed-job count is meaningless for a NULL-batch snapshot → 0.
+    const failedJobCount = r.batchId == null ? 0 : (r.batchFailedJobs ?? 0);
+    const batchTotalJobs = r.batchId == null ? null : (r.batchTotalJobs ?? 0);
+    const batchCompletedJobs = r.batchId == null ? null : (r.batchCompletedJobs ?? 0);
+    // Prefer the accurate per-snapshot membership count; fall back to the stored
+    // companiesCount for legacy snapshots without detail rows.
+    const companyCount = (r.arcCompanyCount ?? 0) > 0 ? r.arcCompanyCount : r.companiesCount;
+    const isPartial = isPartialBatch({
+      batchId: r.batchId,
+      failedJobCount,
+      completedCompanyCount: batchCompletedJobs,
+      totalCompanyCount: batchTotalJobs,
+      // A known non-'completed' batch (e.g. cancelled) is never full-universe, so it
+      // is flagged PARTIAL even if its job counts happen to look complete.
+      batchStatus: r.batchStatus,
+    });
+    // Drop the internal raw aggregate alias; expose the derived fields.
+    const { arcCompanyCount: _arc, batchFailedJobs: _bf, ...rest } = r;
+    return { ...rest, companyCount, companiesCount: r.companiesCount, failedJobCount, batchTotalJobs, batchCompletedJobs, isPartial };
+  });
 }
 
 // Full single result including results_data, fetched on demand (e.g. CSV export).
