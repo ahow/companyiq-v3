@@ -104,6 +104,13 @@ jobs:
       - name: tsc diagnostic baseline gate
         run: bash ci/check-tsc-baseline.sh
 
+      - name: Guard against deletion of tracked release/regression evidence
+        # Fails the PR if it deletes any tracked file under the protected evidence
+        # paths (deliverables/release-evidence/, docs/worker-isolation/evidence/).
+        # Scoped narrowly so ordinary source/doc deletions elsewhere are unaffected.
+        # Needs base-branch history — the checkout above uses fetch-depth: 0.
+        run: bash ci/check-evidence-not-deleted.sh
+
       - name: Run non-quarantined test suite
         run: bash ci/run-tests.sh
 
