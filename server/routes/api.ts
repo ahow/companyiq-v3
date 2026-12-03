@@ -768,6 +768,284 @@ apiRouter.get("/frameworks/:id", async (req: Request, res: Response) => {
   }
 });
 
+// ─── #89 OPTION (a): framework-scoped "latest VALID result per company" ──────────
+//
+// A NEW, ADDITIVE read path. It does NOT touch GET /results, GET /results/:id,
+// GET /results/:id/csv, or the public share export — those keep returning whole
+// snapshots unchanged. This endpoint instead returns ONE row per company: that
+// company's latest SELECTABLE snapshot membership for the given framework, where
+// "selectable" is decided by the shared, unit-tested selection rule
+// (isSelectableSnapshot / isGenuinelyCompleteBatch via
+// storage.getLatestSelectableSnapshotPerCompany) — completed, non-rejected,
+// genuinely-complete (per-company) snapshots only. A partial re-run (e.g. batch
+// 2537, 9/13) can therefore only surface for the companies whose own job
+// completed and that it actually contains; it never wins a framework wholesale.
+//
+// The selection logic lives ENTIRELY in the shared helper — this route only
+// gathers the chosen per-company rows out of their snapshots and shapes them.
+
+/**
+ * Gather, for one framework, each company's latest VALID per-company result row.
+ * Reuses storage.getLatestSelectableSnapshotPerCompany (the shared selection
+ * rule) to pick companyId -> winning analysis_results.id, then pulls each
+ * company's own entry out of that snapshot's resultsData. One snapshot is fetched
+ * at most once even when it wins for many companies. Returns the resolved
+ * frameworkName plus one annotated row per company (provenance: _sourceResultId /
+ * _sourceBatchId / _sourceCreatedAt), ordered by company name for stable output.
+ */
+async function gatherFrameworkLatestPerCompany(
+  frameworkId: number,
+  workspaceId: number,
+): Promise<{ frameworkName: string | null; rows: any[] }> {
+  // companyId -> winning result id (THE shared selection rule; never re-implemented here).
+  const latestByCompany = await storage.getLatestSelectableSnapshotPerCompany(frameworkId, workspaceId);
+
+  // Group the chosen companies by their winning snapshot so each snapshot's
+  // (potentially large) resultsData blob is fetched only once.
+  const companiesByResult = new Map<number, number[]>();
+  for (const [companyId, resultId] of latestByCompany) {
+    const list = companiesByResult.get(resultId);
+    if (list) list.push(companyId);
+    else companiesByResult.set(resultId, [companyId]);
+  }
+
+  let frameworkName: string | null = null;
+  const rows: any[] = [];
+  for (const [resultId, companyIds] of companiesByResult) {
+    const snap = await storage.getAnalysisResultById(resultId, workspaceId);
+    if (!snap) continue; // snapshot vanished (deleted concurrently) — skip its companies
+    if (!frameworkName && (snap as any).frameworkName) frameworkName = (snap as any).frameworkName;
+    const data: any[] = Array.isArray((snap as any).resultsData) ? (snap as any).resultsData : [];
+    const wanted = new Set(companyIds);
+    for (const entry of data) {
+      const cid = Number(entry?.companyId);
+      if (!Number.isFinite(cid) || !wanted.has(cid)) continue;
+      rows.push({
+        ...entry,
+        // provenance of the winning snapshot this company's row came from
+        _sourceResultId: resultId,
+        _sourceBatchId: (snap as any).batchId ?? null,
+        _sourceCreatedAt: (snap as any).createdAt ?? null,
+      });
+    }
+  }
+
+  // Fallback framework name if no snapshot carried one.
+  if (!frameworkName) {
+    try {
+      const fw = await storage.getFrameworkById(frameworkId, workspaceId);
+      frameworkName = (fw as any)?.name ?? null;
+    } catch { /* non-fatal */ }
+  }
+
+  rows.sort((a, b) => String(a.companyName ?? "").localeCompare(String(b.companyName ?? "")));
+  return { frameworkName, rows };
+}
+
+// GET /frameworks/:id/results — each company's latest VALID result for this
+// framework (one row per company). JSON list, shaped like the per-company result
+// rows the client already consumes, plus snapshot provenance fields.
+apiRouter.get("/frameworks/:id/results", async (req: Request, res: Response) => {
+  try {
+    const { workspaceId } = getSessionContext(req);
+    const frameworkId = parseInt(String(req.params.id), 10);
+    if (!Number.isFinite(frameworkId)) return res.status(400).json({ error: "Invalid framework id." });
+    const framework = await storage.getFrameworkById(frameworkId, workspaceId);
+    if (!framework) return res.status(404).json({ error: "Framework not found" });
+
+    const { frameworkName, rows } = await gatherFrameworkLatestPerCompany(frameworkId, workspaceId);
+    res.json({
+      frameworkId,
+      frameworkName: frameworkName ?? (framework as any).name ?? null,
+      companyCount: rows.length,
+      results: rows,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// GET /frameworks/:id/results/csv — CSV export of the SAME framework-scoped
+// per-company-latest selection. Mirrors the column/format conventions of
+// GET /results/:id/csv (base, feature-flag-off column set): same escapeCSV,
+// realQuotes, normalizeVerdict/isMet verdict handling, and researchStatus columns.
+apiRouter.get("/frameworks/:id/results/csv", async (req: Request, res: Response) => {
+  try {
+    const { workspaceId } = getSessionContext(req);
+    const frameworkId = parseInt(String(req.params.id), 10);
+    if (!Number.isFinite(frameworkId)) return res.status(400).json({ error: "Invalid framework id." });
+    const framework = await storage.getFrameworkById(frameworkId, workspaceId);
+    if (!framework) return res.status(404).json({ error: "Framework not found" });
+
+    const { frameworkName, rows: gathered } = await gatherFrameworkLatestPerCompany(frameworkId, workspaceId);
+
+    // Replicate the client filter used by /results/:id/csv.
+    const exclParam = String((req.query.excludeNonComprehensive ?? "")).toLowerCase();
+    const excludeNonComprehensive = exclParam === "1" || exclParam === "true";
+    let rows: any[] = gathered;
+    if (excludeNonComprehensive) {
+      rows = rows.filter((r: any) => r.researchStatus?.comprehensive !== false);
+    }
+
+    // ── escaping / quote filters — identical conventions to /results/:id/csv ──
+    const escapeCSV = (val: any) => {
+      const str = String(val ?? "");
+      return str.includes(",") || str.includes('"') || str.includes("\n")
+        ? `"${str.replace(/"/g, '""')}"`
+        : str;
+    };
+    const DIAG_SOURCE_URL_PREFIX = "diag://";
+    const DIAG_SOURCES = new Set(["retrieval-diagnostic", "evidence-gate"]);
+    const isRealQuote = (q: any): boolean => {
+      if (!q) return false;
+      const url = (q.sourceUrl || "").trim();
+      if (url.toLowerCase().startsWith(DIAG_SOURCE_URL_PREFIX)) return false;
+      const src = (q.source || "").trim().toLowerCase();
+      if (DIAG_SOURCES.has(src)) return false;
+      const text = (q.text || "").trim();
+      if (!text) return false;
+      if (text.startsWith('{"v":') || text.startsWith('{"topChunks"') || text.startsWith('{"quotesTotal"')) return false;
+      return true;
+    };
+    const realQuotes = (quotes: any[] | null | undefined): any[] => (quotes || []).filter(isRealQuote);
+
+    const formatDate = (d: Date) =>
+      new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+    const fwName = frameworkName || (framework as any).name || "results";
+    const filename = `${fwName}-latest-per-company-${formatDate(new Date())}.csv`;
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/"/g, "'")}"`);
+
+    // Measure titles derived from the first row that has measureScores (same as
+    // /results/:id/csv).
+    const measureTitles: string[] = [];
+    for (const r of rows) {
+      if (r.measureScores && Array.isArray(r.measureScores) && r.measureScores.length > 0) {
+        r.measureScores.forEach((ms: any) => {
+          if (ms.title && !measureTitles.includes(ms.title)) measureTitles.push(ms.title);
+        });
+        break;
+      }
+    }
+
+    // Base (feature-flag-off) column set — byte-for-byte the default column set of
+    // /results/:id/csv, with a leading provenance column so the merged export still
+    // says which snapshot each company's row came from.
+    const baseHeaders = ["Company", "ISIN", "Sector", "Country", "Analysis Status", "Total Score (%)", "Measures Met", "Measures Total", "Coverage Level", "Missing Tier 1 Sources", "Source Result ID", "Source Batch ID", "Source Snapshot Date"];
+    const measureHeaders: string[] = [];
+    for (const title of measureTitles) {
+      measureHeaders.push(`${title} - Score`);
+      measureHeaders.push(`${title} - Rationale`);
+      measureHeaders.push(`${title} - Supporting Quote`);
+      measureHeaders.push(`${title} - Source Document`);
+      measureHeaders.push(`${title} - Source Link`);
+      measureHeaders.push(`${title} - Confidence`);
+      measureHeaders.push(`${title} - Rule ID`);
+      measureHeaders.push(`${title} - Rule Version`);
+      measureHeaders.push(`${title} - Rule Provenance`);
+      measureHeaders.push(`${title} - Rule Source Field`);
+      measureHeaders.push(`${title} - Framework Hash`);
+      measureHeaders.push(`${title} - Fallback Reason`);
+      measureHeaders.push(`${title} - Validation Status`);
+      measureHeaders.push(`${title} - Trace Diagnostics`);
+    }
+    const researchHeaders = researchStatusCsvColumns(null).map((c) => c.header);
+    const headers = [...baseHeaders, ...measureHeaders, "Source Documents", ...researchHeaders];
+    res.write(headers.map(escapeCSV).join(","));
+
+    for (const r of rows) {
+      const binaryTotalScore = r.totalScore ?? "";
+      const binaryMeasuresMet = r.measuresMetCount ?? "";
+      const baseValues = [
+        r.companyName || "",
+        r.isin || "",
+        r.sector || "",
+        r.country || "",
+        r.analysisStatus || "",
+        binaryTotalScore,
+        binaryMeasuresMet,
+        r.measuresTotalCount ?? "",
+        r.coverageLevel || "unknown",
+        (r.missingTier1 || []).join("; "),
+        r._sourceResultId ?? "",
+        r._sourceBatchId ?? "",
+        r._sourceCreatedAt ? formatDate(new Date(r._sourceCreatedAt)) : "",
+      ];
+
+      const titleToUrl: Record<string, string> = {};
+      for (const doc of (r.sourceDocuments || [])) {
+        if (doc.title && doc.url) titleToUrl[doc.title.toLowerCase()] = doc.url;
+        if (doc.url) titleToUrl[doc.url.toLowerCase()] = doc.url;
+      }
+
+      const measureValues: string[] = [];
+      for (const title of measureTitles) {
+        const ms = (r.measureScores || []).find((m: any) => m.title === title);
+        if (ms) {
+          measureValues.push(normalizeVerdict(ms.verdict || (ms.score > 0 ? "Yes" : "No")));
+          measureValues.push(ms.evidenceSummary || "");
+          const quotes = realQuotes(ms.quotes).map((q: any) => q.text).filter(Boolean);
+          if (isMet(ms.verdict, ms.score)) {
+            measureValues.push(quotes.join(" | "));
+          } else {
+            measureValues.push("");
+          }
+          const sourceNames: string[] = [];
+          const sourceLinks: string[] = [];
+          const seenSources = new Set<string>();
+          for (const q of realQuotes(ms.quotes)) {
+            if (!q.source) continue;
+            const srcKey = q.source.toLowerCase();
+            if (seenSources.has(srcKey)) continue;
+            seenSources.add(srcKey);
+            sourceNames.push(q.source);
+            const url = titleToUrl[srcKey] || "";
+            if (url) {
+              sourceLinks.push(url);
+            } else {
+              const matchedKey = Object.keys(titleToUrl).find((k) => k.includes(srcKey) || srcKey.includes(k));
+              sourceLinks.push(matchedKey ? titleToUrl[matchedKey] : "");
+            }
+          }
+          measureValues.push(sourceNames.join(" ; "));
+          measureValues.push(sourceLinks.join(" ; "));
+          measureValues.push(ms.confidence || "Low");
+          const dt = ms.decisionTrace || null;
+          const cr = dt?.canonicalRule || null;
+          measureValues.push(cr?.ruleId ?? "");
+          measureValues.push(cr?.ruleVersion != null ? String(cr.ruleVersion) : "");
+          measureValues.push(cr?.provenance ?? "");
+          measureValues.push(cr?.sourceField ?? "");
+          measureValues.push(dt?.frameworkHash ?? "");
+          measureValues.push(dt?.fallbackActivated ? (dt?.fallbackReason ?? "") : "");
+          measureValues.push(dt?.validation?.status ?? "");
+          measureValues.push((dt?.diagnostics || []).join(" | "));
+        } else {
+          measureValues.push("", "", "", "", "", "", "", "", "", "", "", "", "", "");
+        }
+      }
+
+      const sourceDocs = (r.sourceDocuments || [])
+        .map((d: any) => `${d.title || ""} [${d.url || ""}]`)
+        .filter(Boolean)
+        .join(" ; ");
+      const researchValues = researchStatusCsvColumns(r.researchStatus).map((c) => c.value);
+
+      const rowValues = [...baseValues, ...measureValues, sourceDocs, ...researchValues];
+      res.write("\n" + rowValues.map(escapeCSV).join(","));
+    }
+
+    res.end();
+  } catch (error: any) {
+    if (res.headersSent) {
+      try { res.end(); } catch { /* noop */ }
+      return;
+    }
+    res.status(500).json({ error: error.message });
+  }
+});
+
 apiRouter.post("/frameworks", async (req: Request, res: Response) => {
   try {
     const { workspaceId } = getSessionContext(req);

@@ -119,3 +119,59 @@ test("selectLatestSelectablePerCompany: newest ELIGIBLE wins among complete snap
   const rows: SnapshotMembership[] = [{ companyId: 7, ...older }, { companyId: 7, ...newer }];
   assert.equal(selectLatestSelectablePerCompany(rows).get(7)!.resultId, 11);
 });
+
+// ─── #89 OPTION (a) — framework-scoped per-company-latest selection ──────────────
+// Models the exact membership set the new GET /frameworks/:id/results endpoint
+// feeds through selectLatestSelectablePerCompany (via storage
+// .getLatestSelectableSnapshotPerCompany): one framework, several companies spread
+// across completed / rejected / non-completed / partial-batch snapshots. Asserts
+// exactly one latest-VALID row per company and that every ineligible membership is
+// excluded.
+test("framework-scoped #89(a): picks latest valid per company; excludes rejected / non-completed / partial-batch", () => {
+  // Clean full batch (older) — baseline good result for companies 1..4.
+  const full = { batchId: 3000, acceptanceState: "pending", createdAt: "2026-11-10", batchStatus: "completed", totalJobs: 4, completedJobs: 4, failedJobs: 0, companyJobStatus: "completed" };
+  // A NEWER rejected snapshot for company 1 — must NOT win (rejected overrides).
+  const rejectedNewer = { resultId: 4101, batchId: 3001, acceptanceState: "rejected", createdAt: "2026-11-20", batchStatus: "completed", totalJobs: 1, completedJobs: 1, failedJobs: 0, companyJobStatus: "completed" };
+  // A NEWER running (non-completed) snapshot for company 2 with NO per-company job
+  // record → falls back to the batch-level genuine-completion guard, which a
+  // 'running' batch fails → must NOT win.
+  const runningNewer = { resultId: 4102, batchId: 3002, acceptanceState: "pending", createdAt: "2026-11-21", batchStatus: "running", totalJobs: 10, completedJobs: 6, failedJobs: 0 };
+  // A NEWER PARTIAL batch (status=completed, 2/5) touching companies 3 & 4:
+  //   company 3's own job completed → it SHOULD win the partial (newer);
+  //   company 4's own job failed    → it must keep its clean full result.
+  const partialNewer = { batchId: 3003, acceptanceState: "pending", createdAt: "2026-11-22", batchStatus: "completed", totalJobs: 5, completedJobs: 2, failedJobs: 3 };
+
+  const rows: SnapshotMembership[] = [
+    { companyId: 1, resultId: 4000, ...full },
+    { companyId: 2, resultId: 4000, ...full },
+    { companyId: 3, resultId: 4000, ...full },
+    { companyId: 4, resultId: 4000, ...full },
+    { companyId: 1, ...rejectedNewer },
+    { companyId: 2, ...runningNewer },
+    { companyId: 3, resultId: 4103, ...partialNewer, companyJobStatus: "completed" },
+    { companyId: 4, resultId: 4103, ...partialNewer, companyJobStatus: "failed" },
+  ];
+
+  const sel = selectLatestSelectablePerCompany(rows);
+  assert.equal(sel.size, 4, "one row per company");
+  assert.equal(sel.get(1)!.resultId, 4000, "company 1 keeps clean full result (newer one was rejected)");
+  assert.equal(sel.get(2)!.resultId, 4000, "company 2 keeps clean full result (newer one was still running)");
+  assert.equal(sel.get(3)!.resultId, 4103, "company 3 surfaces the newer partial (its own job completed)");
+  assert.equal(sel.get(4)!.resultId, 4000, "company 4 keeps clean full result (its partial job failed)");
+});
+
+test("framework-scoped #89(a): a company with ONLY rejected/non-completed memberships is excluded entirely", () => {
+  const rows: SnapshotMembership[] = [
+    // company 5: only a rejected snapshot — no valid latest at all.
+    { companyId: 5, resultId: 4200, batchId: 3100, acceptanceState: "rejected", createdAt: "2026-11-15", batchStatus: "completed", totalJobs: 1, completedJobs: 1, failedJobs: 0, companyJobStatus: "completed" },
+    // company 6: only a partial-batch membership whose own job failed — excluded.
+    { companyId: 6, resultId: 4201, batchId: 3101, acceptanceState: "pending", createdAt: "2026-11-16", batchStatus: "completed", totalJobs: 5, completedJobs: 2, failedJobs: 3, companyJobStatus: "failed" },
+    // company 7: a clean, completed, null-batch (manual) snapshot — selectable.
+    { companyId: 7, resultId: 4202, batchId: null, acceptanceState: "pending", createdAt: "2026-11-17" },
+  ];
+  const sel = selectLatestSelectablePerCompany(rows);
+  assert.equal(sel.has(5), false, "company 5 excluded (only rejected)");
+  assert.equal(sel.has(6), false, "company 6 excluded (own job failed in partial batch)");
+  assert.equal(sel.get(7)!.resultId, 4202, "company 7 included (clean manual snapshot)");
+  assert.equal(sel.size, 1);
+});
