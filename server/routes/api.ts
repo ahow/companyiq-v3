@@ -32,6 +32,7 @@ import { extractVerdictOverrideReason } from "../lib/verdict-override.js";
 // WP02/A1 (additive): explicit research-state accounting. Pure derivation —
 // never affects scores/verdicts; attached to responses as metadata only.
 import { buildManifest, deriveResearchStatus, researchStatusCsvColumns, deriveEvidenceCompleteness, deriveQuoteReuse } from "../../shared/research-state.js";
+import { BASE_RESULT_CSV_HEADERS, SOURCE_DOCUMENTS_HEADER, measureCsvHeaders, researchCsvHeaders, deriveMeasureTitles, resultCsvBaseCells, resultCsvMeasureCells, resultCsvSourceDocsCell, resultCsvResearchCells } from "../lib/result-csv-row.js";
 // RC1: checklist embedding content check flags (central scoring-fix flags module).
 import { rc1EmbeddingContentCheckEnabled, rc1ChecklistContentFetchChars, p1CorpusRefreshEndpointEnabled, frameworkLineageFreezeEnabled, freezeFrameworkKey, csvRunManifestExportEnabled, scoringVoteExportEnabled, attributionManualDomainsAtGateEnabled, pinnedDocumentsEnabled, unionOwnDomains, normalizeDomain, snapshotNonDefaultScoringFixFlags, formatVoteString, runHeaderFullFlagSnapshotEnabled, readSelfConsistencyVoteFromTrace, checklistSourceTypeClassifyEnabled, confidenceFlagsExportEnabled } from "../lib/scoring-fix-flags.js";
 // Read-only retrieval confidence flags (own-document discovery/starvation signals).
@@ -764,6 +765,189 @@ apiRouter.get("/frameworks/:id", async (req: Request, res: Response) => {
     const measures = await storage.getFrameworkMeasures(framework.id);
     res.json({ framework, measures });
   } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ─── #89 OPTION (a): framework-scoped "latest VALID result per company" ──────────
+//
+// A NEW, ADDITIVE read path. It does NOT touch GET /results, GET /results/:id,
+// GET /results/:id/csv, or the public share export — those keep returning whole
+// snapshots unchanged. This endpoint instead returns ONE row per company: that
+// company's latest SELECTABLE snapshot membership for the given framework, where
+// "selectable" is decided by the shared, unit-tested selection rule
+// (isSelectableSnapshot / isGenuinelyCompleteBatch via
+// storage.getLatestSelectableSnapshotPerCompany) — completed, non-rejected,
+// genuinely-complete (per-company) snapshots only. A partial re-run (e.g. batch
+// 2537, 9/13) can therefore only surface for the companies whose own job
+// completed and that it actually contains; it never wins a framework wholesale.
+//
+// The selection logic lives ENTIRELY in the shared helper — this route only
+// gathers the chosen per-company rows out of their snapshots and shapes them.
+
+/**
+ * Gather, for one framework, each company's latest VALID per-company result row.
+ * Reuses storage.getLatestSelectableSnapshotPerCompany (the shared selection
+ * rule) to pick companyId -> winning analysis_results.id, then pulls each
+ * company's own entry out of that snapshot's resultsData. One snapshot is fetched
+ * at most once even when it wins for many companies. Returns the resolved
+ * frameworkName plus one annotated row per company (provenance: _sourceResultId /
+ * _sourceBatchId / _sourceCreatedAt), ordered by company name for stable output.
+ */
+async function gatherFrameworkLatestPerCompany(
+  frameworkId: number,
+  workspaceId: number,
+): Promise<{ frameworkName: string | null; rows: any[] }> {
+  // companyId -> winning result id (THE shared selection rule; never re-implemented here).
+  const latestByCompany = await storage.getLatestSelectableSnapshotPerCompany(frameworkId, workspaceId);
+
+  // Group the chosen companies by their winning snapshot so each snapshot's
+  // (potentially large) resultsData blob is fetched only once.
+  const companiesByResult = new Map<number, number[]>();
+  for (const [companyId, resultId] of latestByCompany) {
+    const list = companiesByResult.get(resultId);
+    if (list) list.push(companyId);
+    else companiesByResult.set(resultId, [companyId]);
+  }
+
+  let frameworkName: string | null = null;
+  const rows: any[] = [];
+  for (const [resultId, companyIds] of companiesByResult) {
+    const snap = await storage.getAnalysisResultById(resultId, workspaceId);
+    if (!snap) continue; // snapshot vanished (deleted concurrently) — skip its companies
+    if (!frameworkName && (snap as any).frameworkName) frameworkName = (snap as any).frameworkName;
+    const data: any[] = Array.isArray((snap as any).resultsData) ? (snap as any).resultsData : [];
+    const wanted = new Set(companyIds);
+    for (const entry of data) {
+      const cid = Number(entry?.companyId);
+      if (!Number.isFinite(cid) || !wanted.has(cid)) continue;
+      rows.push({
+        ...entry,
+        // provenance of the winning snapshot this company's row came from
+        _sourceResultId: resultId,
+        _sourceBatchId: (snap as any).batchId ?? null,
+        _sourceCreatedAt: (snap as any).createdAt ?? null,
+      });
+    }
+  }
+
+  // Fallback framework name if no snapshot carried one.
+  if (!frameworkName) {
+    try {
+      const fw = await storage.getFrameworkById(frameworkId, workspaceId);
+      frameworkName = (fw as any)?.name ?? null;
+    } catch { /* non-fatal */ }
+  }
+
+  rows.sort((a, b) => String(a.companyName ?? "").localeCompare(String(b.companyName ?? "")));
+  return { frameworkName, rows };
+}
+
+// GET /frameworks/:id/results — each company's latest VALID result for this
+// framework (one row per company). JSON list, shaped like the per-company result
+// rows the client already consumes, plus snapshot provenance fields.
+apiRouter.get("/frameworks/:id/results", async (req: Request, res: Response) => {
+  try {
+    const { workspaceId } = getSessionContext(req);
+    const frameworkId = parseInt(String(req.params.id), 10);
+    if (!Number.isFinite(frameworkId)) return res.status(400).json({ error: "Invalid framework id." });
+    const framework = await storage.getFrameworkById(frameworkId, workspaceId);
+    if (!framework) return res.status(404).json({ error: "Framework not found" });
+
+    const { frameworkName, rows } = await gatherFrameworkLatestPerCompany(frameworkId, workspaceId);
+    res.json({
+      frameworkId,
+      frameworkName: frameworkName ?? (framework as any).name ?? null,
+      companyCount: rows.length,
+      results: rows,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// GET /frameworks/:id/results/csv — CSV export of the SAME framework-scoped
+// per-company-latest selection. Mirrors the column/format conventions of
+// GET /results/:id/csv (base, feature-flag-off column set): same escapeCSV,
+// realQuotes, normalizeVerdict/isMet verdict handling, and researchStatus columns.
+apiRouter.get("/frameworks/:id/results/csv", async (req: Request, res: Response) => {
+  try {
+    const { workspaceId } = getSessionContext(req);
+    const frameworkId = parseInt(String(req.params.id), 10);
+    if (!Number.isFinite(frameworkId)) return res.status(400).json({ error: "Invalid framework id." });
+    const framework = await storage.getFrameworkById(frameworkId, workspaceId);
+    if (!framework) return res.status(404).json({ error: "Framework not found" });
+
+    const { frameworkName, rows: gathered } = await gatherFrameworkLatestPerCompany(frameworkId, workspaceId);
+
+    // Replicate the client filter used by /results/:id/csv.
+    const exclParam = String((req.query.excludeNonComprehensive ?? "")).toLowerCase();
+    const excludeNonComprehensive = exclParam === "1" || exclParam === "true";
+    let rows: any[] = gathered;
+    if (excludeNonComprehensive) {
+      rows = rows.filter((r: any) => r.researchStatus?.comprehensive !== false);
+    }
+
+    // ── escaping — identical convention to /results/:id/csv. (Quote filtering,
+    // measure/base cell mapping etc. now live in the shared result-csv-row helper.)
+    const escapeCSV = (val: any) => {
+      const str = String(val ?? "");
+      return str.includes(",") || str.includes('"') || str.includes("\n")
+        ? `"${str.replace(/"/g, '""')}"`
+        : str;
+    };
+
+    const formatDate = (d: Date) =>
+      new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+    const fwName = frameworkName || (framework as any).name || "results";
+    const filename = `${fwName}-latest-per-company-${formatDate(new Date())}.csv`;
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename.replace(/"/g, "'")}"`);
+
+    // Column set + per-company cell mapping come from the SHARED result-csv-row
+    // helper, so this framework-scoped export is field-by-field identical to the
+    // established per-snapshot GET /results/:id/csv (base, feature-flag-OFF column
+    // set). The only addition is a 3-column provenance block (which snapshot each
+    // company's row came from), inserted right after the base columns.
+    // server/lib/result-csv-row.test.ts locks the two exports to parity.
+    const measureTitles = deriveMeasureTitles(rows);
+    const PROVENANCE_HEADERS = ["Source Result ID", "Source Batch ID", "Source Snapshot Date"];
+    const headers = [
+      ...BASE_RESULT_CSV_HEADERS,
+      ...PROVENANCE_HEADERS,
+      ...measureCsvHeaders(measureTitles),
+      SOURCE_DOCUMENTS_HEADER,
+      ...researchCsvHeaders(),
+    ];
+    res.write(headers.map(escapeCSV).join(","));
+
+    for (const r of rows) {
+      // Base + measure + Source Documents + research cells all come from the
+      // shared helper (field-by-field identical to GET /results/:id/csv). The
+      // 3-column provenance block is spliced in right after the base cells to
+      // match the header layout above.
+      const provenanceValues = [
+        r._sourceResultId ?? "",
+        r._sourceBatchId ?? "",
+        r._sourceCreatedAt ? formatDate(new Date(r._sourceCreatedAt)) : "",
+      ];
+      const rowValues = [
+        ...resultCsvBaseCells(r),
+        ...provenanceValues,
+        ...resultCsvMeasureCells(r, measureTitles),
+        resultCsvSourceDocsCell(r),
+        ...resultCsvResearchCells(r),
+      ];
+      res.write("\n" + rowValues.map(escapeCSV).join(","));
+    }
+
+    res.end();
+  } catch (error: any) {
+    if (res.headersSent) {
+      try { res.end(); } catch { /* noop */ }
+      return;
+    }
     res.status(500).json({ error: error.message });
   }
 });

@@ -11,6 +11,7 @@ import { diagTags, getDiagContext } from "./lib/diag-context.js";
 import { restoreCompanyToLastCompleted, INTERMEDIATE_STATUSES } from "./lib/restore-completed.js";
 import { frozenCorpusContentHashReuse, frameworkScopeConfigEnrichEnabled, frozenCorpusFrameworkScopedEnabled } from "./lib/scoring-fix-flags.js";
 import { enrichFrameworkScopeConfig } from "./lib/framework-scope-config.js";
+import { selectLatestSelectablePerCompany } from "./lib/latest-snapshot-selection.js";
 import { type AttemptOwnership, type FenceDb, runFencedWrite, fenceLogScore, fenceLogTerminal, dispatchRevokedReason, lockJobAndBatch, claimPredicate, successCompletionPredicate, failureRecordPredicate, ownershipFromContext } from "./lib/lifecycle-fence.js";
 import {
   documentUpsertFingerprint,
@@ -3845,6 +3846,65 @@ export async function getAnalysisResultsMeta(workspaceId: number) {
     .from(schema.analysisResults)
     .where(eq(schema.analysisResults.workspaceId, workspaceId))
     .orderBy(desc(schema.analysisResults.createdAt));
+}
+
+// #83 / #89 — For a framework, return the latest SELECTABLE snapshot per company:
+// newest created_at wins, but a company's membership is eligible only when it is
+// NOT rejected/recovered AND (OPTION (b), per-company) THAT company's own job
+// completed — analysis_jobs.status='completed' (not 'failed'/'cancelled') — OR the
+// row is not tied to any batch, OR (legacy rows with no per-company job record) its
+// batch genuinely completed. A partial re-run (e.g. batch 2537: 9/13, 4 failed) no
+// longer hides its genuinely-completed companies: each of its 9 completed companies
+// becomes selectable (and, being newer, wins over batch 2538 for those 9), while its
+// 4 failed company jobs stay excluded — the partial batch still never wins the
+// framework wholesale. Returns a map of company_id -> winning analysis_results id.
+// Read-only; shares the exact predicate as the pure selection module so it is
+// independently testable (server/lib/latest-snapshot-selection.ts).
+export async function getLatestSelectableSnapshotPerCompany(
+  frameworkId: number,
+  workspaceId: number,
+): Promise<Map<number, number>> {
+  const rows = (await db.execute(sql`
+    SELECT arc.company_id,
+           ar.id AS result_id,
+           ar.batch_id,
+           ar.acceptance_state,
+           ar.created_at,
+           b.status AS batch_status,
+           b.total_jobs,
+           b.completed_jobs,
+           b.failed_jobs,
+           aj.status AS company_job_status
+      FROM analysis_result_companies arc
+      JOIN analysis_results ar ON ar.id = arc.result_id
+      LEFT JOIN batch_runs b ON b.id = ar.batch_id
+      -- #89 OPTION (b): this company's OWN per-company job outcome for this batch.
+      -- (batch_id, company_id) is unique in analysis_jobs, so this never multiplies rows.
+      LEFT JOIN analysis_jobs aj ON aj.batch_id = ar.batch_id AND aj.company_id = arc.company_id
+     WHERE ar.framework_id = ${frameworkId}
+       AND ar.workspace_id = ${workspaceId}
+       AND arc.company_id IS NOT NULL
+  `).then((x: any) => x.rows)) as any[];
+  const memberships = rows.map((r) => ({
+    companyId: Number(r.company_id),
+    resultId: Number(r.result_id),
+    batchId: r.batch_id == null ? null : Number(r.batch_id),
+    acceptanceState: r.acceptance_state as string | null,
+    createdAt: r.created_at as string,
+    batchStatus: r.batch_status as string | null,
+    totalJobs: r.total_jobs == null ? null : Number(r.total_jobs),
+    completedJobs: r.completed_jobs == null ? null : Number(r.completed_jobs),
+    failedJobs: r.failed_jobs == null ? null : Number(r.failed_jobs),
+    companyJobStatus: r.company_job_status == null ? null : (r.company_job_status as string),
+    // The snapshot-save path only writes an analysis_result_companies row for a
+    // company that completed with a non-empty stored result, so membership
+    // presence already asserts the non-empty-result half of companyResultCounts.
+    hasNonEmptyResult: true as const,
+  }));
+  const selected = selectLatestSelectablePerCompany(memberships);
+  const out = new Map<number, number>();
+  for (const [companyId, row] of selected) out.set(companyId, row.resultId);
+  return out;
 }
 
 // Full single result including results_data, fetched on demand (e.g. CSV export).
