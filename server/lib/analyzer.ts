@@ -1111,6 +1111,56 @@ Evaluate this measure and return a JSON object with exactly these fields:
   return { system, prompt };
 }
 
+// ─── Revised Binary Scoring Prompt (EXPERIMENT ONLY — NOT on the production path) ──
+//
+// buildBinaryScoringPromptRevised is a SEPARATE copy of the binary scoring prompt
+// used solely by the offline grading-prompt A/B experiment (see
+// server/scripts/item2_prompt_experiment.ts). It is NEVER called by
+// scoreSingleMeasurePass / scoreSingleMeasure or anything on the production
+// analysis path — those continue to call buildBinaryScoringPrompt above, which is
+// left byte-identical. This function simply takes the production system prompt and
+// APPENDS a block of neutrally-worded general scoring principles approved on
+// 3 Dec 2026 (CompanyIQ_Rule_Clarifications.md). The user prompt is unchanged, so
+// the revised system prompt is a strict prefix of production + the appended block,
+// which keeps the diff auditable. No company names appear anywhere in the block.
+const REVISED_SCORING_PRINCIPLES_BLOCK = `
+
+ADDITIONAL GENERAL SCORING PRINCIPLES (apply ALONGSIDE the rules above; they clarify, and never loosen, the requirement for clear, specific, company-own evidence):
+
+1. "OR" MEANS ANY ONE. Where a rule lists alternatives joined by "or", satisfying any single one of those alternatives is sufficient. Do not require more than one of the listed alternatives, and do not require elements the rule does not ask for.
+
+2. REASONABLE INFERENCE FROM ADJACENT TEXT IS ALLOWED. A figure, metric or statement presented together with the relevant assessment — on the same slide, in the same table, or in immediately adjacent text — may be read as relating to that assessment, even without an explicit restatement of the link.
+
+3. DEPTH IS NOT REQUIRED UNLESS THE RULE ASKS FOR IT. When the rule asks only for a stated timeframe, a named programme, or a named role, that element on its own is enough. Additional rigour, methodology, quantification or detail beyond what the rule explicitly requests is NOT required and must not be used as a reason to score No.
+
+4. THE COMPANY'S OWN ACTIVITY, IN SUBSTANCE — ONLY THE COMPANY'S OWN DISCLOSURE COUNTS. Evidence must be the company's own disclosure about its own activity. Third-party material, or material about another company, does not count. In particular these do NOT meet a measure: an example or illustrative transaction offered in place of the company's own investment total; a stake or investment in another company offered as investment in the company's own business; awards or external recognition offered in place of the company's own stated objectives.
+
+5. PHYSICAL-RISK MEASURES NEED A PHYSICAL-RISK LINK. For a measure concerned with physical risk, general climate-risk oversight, general risk-management language, or efficiency/resource programmes do NOT count unless they are tied to a physical hazard — either explicitly, or by reasonable inference from immediately adjacent text (principle 2). A board or committee review counts only when the same disclosure places physical risk within the process being reviewed.
+
+6. A PROCESS MUST BE IDENTIFIABLE AS WHAT THE MEASURE ASKS FOR, whether by its name or by a clearly stated purpose. An unnamed process with no stated purpose matching the measure does not qualify.
+
+7. PLANS ARE NOT PRACTICE. A stated intention, aspiration, target, or future plan to do something does not, on its own, satisfy a measure that asks for an established practice, process, role or activity — unless the measure itself explicitly asks only for the plan or commitment.
+
+8. SCOPE OF EXECUTIVE ACCOUNTABILITY. Where a measure asks for a named executive accountable for the topic, the accountability must cover the firm's OWN operations and workforce for that topic. Accountability limited to a single business line, to a single product, or to the sale of a product to customers does NOT satisfy a firm-wide accountability measure.`;
+
+/**
+ * EXPERIMENT-ONLY revised binary scoring prompt. See the comment block above.
+ * Returns the production prompt with the approved general principles appended to
+ * the system message. The production path does not reference this function.
+ */
+export function buildBinaryScoringPromptRevised(opts: {
+  companyName: string;
+  measure: FrameworkMeasure;
+  evidenceText: string;
+  terminology?: TerminologyMap;
+  topicDescription: string;
+  temporalWarning?: string | null;
+  framework?: Framework;
+}): { system: string; prompt: string } {
+  const base = buildBinaryScoringPrompt(opts);
+  return { system: base.system + REVISED_SCORING_PRINCIPLES_BLOCK, prompt: base.prompt };
+}
+
 // ─── Partial Scoring Prompt ─────────────────────────────────────────────────
 
 export function buildPartialScoringPrompt(opts: {
