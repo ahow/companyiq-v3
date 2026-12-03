@@ -1555,9 +1555,20 @@ apiRouter.get("/batch/status", async (req: Request, res: Response) => {
       // Surface either an LLM credit alert OR a residential-proxy credit alert.
       // The banner renders provider + message, so it already distinguishes an
       // out-of-credit proxy ("evomi_proxy") from an out-of-credit LLM provider.
-      const a =
+      let a =
         (await storage.getActiveSystemAlert("credit_exhaustion")) ||
         (await storage.getActiveSystemAlert("proxy_credit_exhaustion"));
+      // Delivery route for the newer provider/openrouter/balance alerts: when
+      // SYSTEM_ALERT_BANNER_ALL_KINDS is enabled and no credit/proxy alert is
+      // active, surface the most recent active alert of ANY kind so the existing
+      // dashboard banner makes it human-visible (default off: preserves prior
+      // behaviour). See docs: system_alerts_delivery.
+      if (!a && (process.env.SYSTEM_ALERT_BANNER_ALL_KINDS || "").toLowerCase() === "true") {
+        try {
+          const all = await storage.getActiveSystemAlerts();
+          if (all && all.length > 0) a = all[0]; // getActiveSystemAlerts orders by id DESC
+        } catch { /* non-fatal */ }
+      }
       if (a) alert = { kind: a.kind, provider: a.provider, message: a.message, since: a.created_at };
     } catch { /* non-fatal */ }
 

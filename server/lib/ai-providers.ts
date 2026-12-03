@@ -32,6 +32,11 @@ import {
   requestAbortSignal,
 } from "./lifecycle-fence.js";
 import { isIsolatedChild, remoteAcquire, remoteRelease } from "./isolation-ipc.js";
+import { alertOnOpenRouterError, alertOnProviderCreditAuthError } from "./openrouter-alert.js";
+
+/** Families whose DIRECT calls we alert on for 402/401/403 credit/auth failures.
+ *  openrouter has its own dedicated alert (alertOnOpenRouterError). */
+const DIRECT_CREDIT_AUTH_ALERT_FAMILIES = new Set(["deepseek", "zai"]);
 
 // ─── Key Collection Helper ───────────────────────────────────────────────────
 
@@ -249,6 +254,18 @@ export function providerMockModeEnabled(): boolean {
     v("LLM_MOCK") === "1" || v("LLM_MOCK") === "true" ||
     v("MOCK_PROVIDERS") === "1" || v("MOCK_PROVIDERS") === "true"
   );
+}
+
+// ─── Experiment: disable provider fallback ───────────────────────────────────
+// When EXPERIMENT_NO_FALLBACK is set, completeScoring retries ONLY the designated
+// primary provider (bounded by SCORING_PROVIDER_RETRIES) and then throws a typed
+// ProviderScoringError instead of silently falling back to another provider. This
+// keeps paired-comparison arms comparable (an "off" vs "on" pair must be graded by
+// the SAME provider/model). OFF by default — production and normal runs are entirely
+// unaffected and keep the existing fallback behaviour.
+export function experimentNoFallbackEnabled(): boolean {
+  const v = (process.env.EXPERIMENT_NO_FALLBACK || "").trim().toLowerCase();
+  return v === "1" || v === "true";
 }
 
 // ─── ItemB part 1: refuse mock mode in a production / Railway runtime ─────────
@@ -1361,6 +1378,10 @@ export async function completeScoring(
             }
             scoringReqLog(ctx, "settle", { provider: primary.name, role: "primary", tryN: attempt + 1, callType, measureId, outcome: "error", ms: Date.now() - t0, reason: String(error?.message || error) });
             const failureClass = classifyProviderError(error);
+            // Fire-and-forget direct-provider credit/auth alert (402/401/403) for
+            // DeepSeek / GLM-z.ai primary calls. Auth failures are NOT caught by the
+            // credit breaker below, so without this they would surface no alert.
+            if (DIRECT_CREDIT_AUTH_ALERT_FAMILIES.has(primary.family)) void alertOnProviderCreditAuthError(error, primary.name);
             lastFailureClass = failureClass;
             if (failureClass === "rate_limited") noteRateLimited();
             const isCredit = failureClass === "quota_exhausted";
@@ -1396,6 +1417,20 @@ export async function completeScoring(
       }
     } else {
       errors.push(`${providerName}: not available`);
+    }
+
+    // EXPERIMENT_NO_FALLBACK: for paired-comparison runs the arm must be graded
+    // ONLY by its designated primary provider. The primary has already exhausted
+    // its bounded retries above; rather than contaminating the arm by falling back
+    // to a different provider/model, abort this call with a typed error so the
+    // caller can exclude (abort) the company for this arm. Default off → the
+    // fallback chain below runs exactly as before in production / normal runs.
+    if (experimentNoFallbackEnabled()) {
+      throw new ProviderScoringError(
+        providerName,
+        lastFailureClass,
+        `[EXPERIMENT_NO_FALLBACK] primary ${providerName} exhausted after retries; fallback disabled: ${errors.join(' | ')}`,
+      );
     }
 
     // Configuration-driven fallback: use PROVIDER_FALLBACK_ORDER to determine
@@ -1448,6 +1483,11 @@ export async function completeScoring(
         }
         scoringReqLog(ctx, "settle", { provider: fallback.name, role: "fallback", callType, measureId, outcome: "error", ms: Date.now() - t0, reason: String(error?.message || error) });
         const fbClass = classifyProviderError(error);
+        // Fire-and-forget openrouter credit/auth-error alert (never awaited, never
+        // throws into the scoring path). No-op unless this is an openrouter
+        // provider AND the error is a 402/credit or 401/403/auth failure.
+        if (fallback.family === "openrouter") void alertOnOpenRouterError(error);
+        else if (DIRECT_CREDIT_AUTH_ALERT_FAMILIES.has(fallback.family)) void alertOnProviderCreditAuthError(error, fallback.name);
         if (fbClass === "rate_limited") noteRateLimited();
         errors.push(`${fallback.name}[${fbClass}]: ${error.message || 'unknown error'}`);
         lastFailureClass = fbClass;
@@ -1530,6 +1570,8 @@ async function completeWithFallbackInner(
       };
     } catch (error: any) {
       if (signal && isScoringCancellation(error, signal)) throw isLifecycleCancelledError(error) ? error : cancellationFromSignal(signal, `fallback-inner:${fallback.name}`);
+      if (fallback.family === "openrouter") void alertOnOpenRouterError(error);
+      else if (DIRECT_CREDIT_AUTH_ALERT_FAMILIES.has(fallback.family)) void alertOnProviderCreditAuthError(error, fallback.name);
       const msg = `${fallback.name}: ${error.message || error.response?.data?.error?.message || 'unknown error'}`;
       errors.push(msg);
       console.warn(`[AI] Fallback ${msg}`);

@@ -34,6 +34,7 @@ import { faultTimeoutMs, maybeFireCancel } from "./fault-inject.js";
 import { resolveDeadlines } from "./deadlines.js";
 import { LifecycleCancelledError, isLifecycleCancelledError, requireOwnershipForBatchWrite, revokeAttempt, createOperationScope, OperationAbortedError, isOperationAbortedError, type OperationScope } from "./lifecycle-fence.js";
 import { searchCompanyDocuments, runTargetedDisclosureQuery, resolveCikForCompany, type DiscoveryResult } from "./discovery.js";
+import { persistDiscoveryDiagnostics, persistDiscoveryDiagnosticsEnabled } from "./discovery-diagnostics.js";
 import {
   getRequirementsForJurisdiction,
   verifyLatestPrimaryDisclosure,
@@ -56,7 +57,7 @@ import { resolveFrozenCorpus, RetrievalFunnel } from "./retrieval-funnel.js";
 import { runBoundedPool } from "./bounded-pool.js";
 import { computeMissingRequiredDocTypes, planCompletenessResearch, buildDocTypeResearchQuery } from "./completeness-research.js";
 import { extractGuidanceObject } from "./framework-guidance-audit.js"; // B4: parse structured guidance for qualifyingInstance aggregation
-import { buildDecisionTrace, computeFrameworkContentHash } from "./framework-v2/reliability/decision-trace.js"; // WS-B: per-decision traceability
+import { buildDecisionTrace, computeFrameworkContentHash, withCascadeInTrace } from "./framework-v2/reliability/decision-trace.js"; // WS-B: per-decision traceability
 import { runTemporalValidation, type TemporalContext } from "./temporal-validation.js";
 import { shouldVerifyDocument, verifyDocumentCompany } from "./company-verification.js";
 import { classifyProvenance, classifyEntityAttribution, isEntityAttributionExclusionEnabled, provenanceToSourceType, isProvenanceRobustnessEnabled, type IrTenantBinding } from "./provenance.js";
@@ -2889,6 +2890,40 @@ async function runFetchPhase(opts: {
   // Update status to fetched
   await storage.updateCompany(companyId, workspaceId, { analysisStatus: "fetched" });
 
+  // Discovery diagnostics (default-on; PERSIST_DISCOVERY_DIAGNOSTICS !== "false").
+  // Persist, per run and per company, which candidate URLs were discovered and
+  // the outcome of each fetch, so a collapsed fetch stage leaves a visible row
+  // (many discovered, few fetched_ok, many failed) instead of a silent empty
+  // corpus. Strictly best-effort: it must never break or slow the analysis, so
+  // the whole block is wrapped and errors are swallowed inside the helper.
+  if (persistDiscoveryDiagnosticsEnabled()) {
+    try {
+      const { db: diagDbRead } = await import("../db.js");
+      const { sql: diagSql } = await import("drizzle-orm");
+      const diagRows: any = await diagDbRead.execute(diagSql`
+        SELECT url, title, type, gate_verdict, fetch_status, failure_reason
+        FROM documents
+        WHERE company_id = ${companyId}
+      `);
+      const candidates = (diagRows?.rows ?? []).map((r: any) => ({
+        url: r.url,
+        title: r.title ?? null,
+        type: r.type ?? null,
+        gateVerdict: r.gate_verdict ?? null,
+        fetchStatus: r.fetch_status ?? null,
+        failureReason: r.failure_reason ?? null,
+      }));
+      await persistDiscoveryDiagnostics({
+        companyId,
+        batchId: batchId ?? null,
+        frameworkId: (framework as any)?.id ?? null,
+        candidates,
+      });
+    } catch (diagErr: any) {
+      console.warn(`[${companyName}] discovery-diagnostics: skipped (non-fatal): ${diagErr?.message || diagErr}`);
+    }
+  }
+
   // PR 1 · Change 1c: return the resolved issuerProfile so runAnalysisPipeline
   // can thread it into the analyze phase for the pre-BM25 sanity gate. Optional
   // — discoveryResult.issuerProfile is itself optional and may be undefined.
@@ -4088,10 +4123,16 @@ async function runAnalyzePhase(opts: {
             if (!Array.isArray(dt.diagnostics)) dt.diagnostics = [];
             dt.diagnostics.push(`topic-term-gate:${(m as any).topicTermGateReason ?? "downgraded"}`);
           }
+          // Persist the cascade voting detail (stage / providers actually used /
+          // per-provider votes / arbiterSidedWith) and the grader-provenance label
+          // into the decision_trace jsonb so future analysis need not reconstruct
+          // it from the model_id string. Purely additive — no-op when the measure
+          // was not scored via the cascade path; never overwrites other trace data.
+          const dtWithCascade = withCascadeInTrace(dt, (m as any)._cascade, (m as any)._gradedBy);
           // CHANGE 6 (reuses SCORING_VOTE_EXPORT): persist the self-consistency vote
           // inside the decision_trace jsonb without overwriting other trace data, so
           // the export can read it back. No-op when the flag is off or no vote exists.
-          return withSelfConsistencyVoteInTrace(dt, (m as any).selfConsistencyVote, scoringVoteExportEnabled());
+          return withSelfConsistencyVoteInTrace(dtWithCascade, (m as any).selfConsistencyVote, scoringVoteExportEnabled());
         })(),
 
         // DIAGNOSTIC-ONLY score-write provenance (batch-1255 §6.2): which job
