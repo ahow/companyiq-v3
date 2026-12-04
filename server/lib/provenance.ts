@@ -103,6 +103,13 @@ export interface ProvenanceInput {
   // domain was promoted to the subsidiary's own evidence. Generic: no company,
   // framework or measure name is encoded here, only the DATA the matcher reads.
   relatedEntities?: RelatedEntity[] | null;
+  // Framework-level block-list (frameworks.negative_domains), keyed by domain.
+  // When the document's registrable domain (eTLD+1) matches an entry, the
+  // document is BLOCKED: classifyProvenance returns third_party with a "blocked"
+  // reason and NEVER promotes it to issuer, regardless of any other signal. This
+  // is DATA read off the framework — no domain literal is encoded here. Absent /
+  // empty / undefined blocks nothing (fail-open). See negative-domain-policy.ts.
+  negativeDomains?: string[] | null;
 }
 
 // A related listed company / parent / peer of the target, as supplied from
@@ -679,6 +686,30 @@ export function classifyProvenance(input: ProvenanceInput): ProvenanceResult {
   }
 
   const host = hostOf(input.url);
+
+  // Rule 0 (framework block-list): if the document's registrable domain matches
+  // an entry in the framework's negative_domains, it is BLOCKED outright — never
+  // issuer, always third_party with a "blocked" reason — so junk/unrelated hosts
+  // can never be promoted to the issuer's own disclosure. DATA-driven: entries
+  // come from the framework row; no domain literal is encoded here.
+  if (host && Array.isArray(input.negativeDomains) && input.negativeDomains.length > 0) {
+    const hostReg0 = registrableDomainOf(host);
+    if (hostReg0) {
+      for (const entry of input.negativeDomains) {
+        if (typeof entry !== "string") continue;
+        const entryReg = registrableDomainOf((entry || "").replace(/^https?:\/\//i, "").split("/")[0]);
+        if (entryReg && entryReg === hostReg0) {
+          return {
+            provenance: "third_party",
+            reason: `blocked by framework negative_domains (${entryReg})`,
+            regulatorHost: null,
+            irPlatformHost: null,
+            identitySignal: "none",
+          };
+        }
+      }
+    }
+  }
 
   // Rule 1: hostname match on primary or related domain.
   const primaryDomain = (input.companyDomain || "").replace(/^www\./i, "").toLowerCase();
