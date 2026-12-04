@@ -1,0 +1,63 @@
+-- scripts/seed/ir-hosting-and-alternative-domains.sql
+--
+-- Framework-level DATA seed for the shared IR-hosting policy + alternative domains.
+-- Mechanism: server/lib/ir-hosting-policy.ts (+ alternative-domain wiring in
+-- provenance.ts). This script only supplies the DATA those mechanisms read.
+--
+-- ⚠️  DO NOT RUN AGAINST PRODUCTION WITHOUT OWNER APPROVAL.
+--     Seed/migration artifact only. Review target framework id(s) first.
+--
+-- Two kinds of DATA:
+--   1. SHARED IR-HOSTING DOMAINS (e.g. q4cdn.com): consulted by the matcher so a
+--      shared host is never accepted as own-disclosure by whole-domain alone.
+--   2. ALTERNATIVE / SUBSIDIARY OWN-DOMAINS (e.g. unicreditgroup.eu for UniCredit,
+--      atmeta.com for Meta): these DO count as own-disclosure by whole-domain.
+--
+-- Inspect first:
+--   SELECT id, name, subsidiary_domains, intake_artefact->'scopeConfig' AS scope_cfg
+--     FROM frameworks WHERE is_active = true;
+
+-- ── 1) Shared IR-hosting domains ───────────────────────────────────────────────
+-- Stored as framework config DATA. If you keep it in intake_artefact.scopeConfig
+-- (jsonb), merge a sharedIrHosts array (idempotent; preserves existing config):
+--
+--   UPDATE frameworks
+--      SET intake_artefact = jsonb_set(
+--            COALESCE(intake_artefact, '{}'::jsonb),
+--            '{scopeConfig,sharedIrHosts}',
+--            COALESCE(intake_artefact->'scopeConfig'->'sharedIrHosts', '[]'::jsonb)
+--              || '["q4cdn.com"]'::jsonb,
+--            true)
+--    WHERE id = :fw_id
+--      AND NOT (COALESCE(intake_artefact->'scopeConfig'->'sharedIrHosts', '[]'::jsonb) @> '["q4cdn.com"]'::jsonb);
+
+-- ── 2) Alternative / subsidiary own-domains ────────────────────────────────────
+-- UniCredit alternative domain unicreditgroup.eu and Meta alternative domain
+-- atmeta.com. Added to subsidiary_domains (DATA keyed to the framework row).
+--
+-- Variant A: subsidiary_domains is a Postgres text[]:
+--   UPDATE frameworks
+--      SET subsidiary_domains =
+--          (SELECT ARRAY(SELECT DISTINCT unnest(COALESCE(subsidiary_domains,'{}') || ARRAY['unicreditgroup.eu'])))
+--    WHERE id = :unicredit_fw_id
+--      AND NOT ('unicreditgroup.eu' = ANY(COALESCE(subsidiary_domains,'{}')));
+--   UPDATE frameworks
+--      SET subsidiary_domains =
+--          (SELECT ARRAY(SELECT DISTINCT unnest(COALESCE(subsidiary_domains,'{}') || ARRAY['atmeta.com'])))
+--    WHERE id = :meta_fw_id
+--      AND NOT ('atmeta.com' = ANY(COALESCE(subsidiary_domains,'{}')));
+--
+-- Variant B: subsidiary_domains is a jsonb array:
+--   UPDATE frameworks
+--      SET subsidiary_domains = COALESCE(subsidiary_domains,'[]'::jsonb) || '["unicreditgroup.eu"]'::jsonb
+--    WHERE id = :unicredit_fw_id
+--      AND NOT (COALESCE(subsidiary_domains,'[]'::jsonb) @> '["unicreditgroup.eu"]'::jsonb);
+--   UPDATE frameworks
+--      SET subsidiary_domains = COALESCE(subsidiary_domains,'[]'::jsonb) || '["atmeta.com"]'::jsonb
+--    WHERE id = :meta_fw_id
+--      AND NOT (COALESCE(subsidiary_domains,'[]'::jsonb) @> '["atmeta.com"]'::jsonb);
+--
+-- Verify:
+--   SELECT id, name, subsidiary_domains FROM frameworks WHERE id IN (:unicredit_fw_id, :meta_fw_id);
+--
+-- Rollback: remove the specific entries added above (mirror of the add statements).
