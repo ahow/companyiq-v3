@@ -1593,6 +1593,12 @@ async function discoverRegistryLane(
   const seen = new Set<string>();
 
   for (const registry of frameworkRegistries) {
+    // In-situ guard: only call .trim() on a string. Callers pass
+    // coerceRegistries(...) output (always string[]) since 15 Nov, but this is
+    // the exact line that historically threw "registry.trim is not a function"
+    // when an object-shaped registry entry reached it — belt-and-suspenders so
+    // it can never throw even if a future caller bypasses the coercer.
+    if (typeof registry !== "string") continue;
     const domain = registry
       .trim()
       .replace(/^https?:\/\//i, "")
@@ -5629,6 +5635,12 @@ async function searchCompanyDocumentsInner(opts: {
   traceSessionHeader(companyName, framework.name || `framework:${framework.id}`);
 
   const edgarFiltered = allCandidates.filter(c => {
+    // In-situ guard: never call .toLowerCase() on a non-string url. The upstream
+    // sanitise block (~line 5588) drops non-string-url candidates as a backstop,
+    // but this is the exact line that historically threw
+    // "c.url.toLowerCase is not a function" — guard it directly so a malformed
+    // candidate can never abort the whole company analysis here.
+    if (typeof c?.url !== "string") return false;
     const u = c.url.toLowerCase();
     if (!/sec\.gov/.test(u)) return true; // Only filter SEC URLs
     // Reject EDGAR index pages

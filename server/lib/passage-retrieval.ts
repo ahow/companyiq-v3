@@ -524,7 +524,14 @@ export function deriveTopicTerms(
   if (topicDescription) parts.push(topicDescription);
   if (frameworkName) parts.push(frameworkName);
   if (evidenceKeywords) parts.push(...evidenceKeywords);
-  if (dataPatterns) parts.push(...dataPatterns.map(p => p.replace(/[^a-z0-9\s]/gi, " ")));
+  // In-situ guard: only call an array method when dataPatterns is actually an
+  // array. The canonical scoring/discovery call sites normalise via
+  // coerceDataPatterns() (which fixed "dataPatterns.flatMap is not a function"
+  // on 15 Nov), but this consumer takes the raw field shape — default to [] for
+  // any non-array (e.g. the keyed-object lexicon shape) so it can never throw.
+  if (Array.isArray(dataPatterns)) {
+    parts.push(...dataPatterns.filter((p): p is string => typeof p === "string").map(p => p.replace(/[^a-z0-9\s]/gi, " ")));
+  }
   const text = parts.join(" ").toLowerCase();
   if (!text.trim()) return DEFAULT_TOPIC_TERMS;
   const tokens = [...new Set(tokenize(text))]
