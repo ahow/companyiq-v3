@@ -5,6 +5,7 @@ import { requireWorkspace, getSessionContext } from "../middleware/auth.js";
 import { addBatchJobs, removeBatchJobs, getQueueStats } from "../queue.js";
 import { cancelBatch, enqueueReliabilityFinalizer, finalizeBatchAndSave, saveBatchSnapshot } from "../worker.js";
 import { markJobAborted } from "../cancellation.js";
+import { evaluateSpendGuard } from "../lib/spend-guard.js";
 // A9 / WP15 (truthful publication). The canonical reader view: when the policy is
 // not `passthrough` the stored per-cell publication records are rendered through
 // the single toPublicationView accessor so API/UI can never diverge from the
@@ -1417,6 +1418,21 @@ apiRouter.post("/analyze", async (req: Request, res: Response) => {
         return res.status(409).json({ error: "run_key already has a terminal result", terminal: true, adopted: true, runKey: reliability.run.runKey, batchId: existingBatch?.id ?? null });
       }
       if (existingBatch) {
+        // Spend guard: a batch held in `awaiting_approval` must NOT be enqueued by
+        // a concurrent/retry adoption — it stays parked until explicitly approved.
+        if (existingBatch.status === "awaiting_approval") {
+          return res.status(202).json({
+            success: false,
+            approvalRequired: true,
+            adopted: true,
+            batchId: existingBatch.id,
+            status: "awaiting_approval",
+            runKey: reliability.run.runKey,
+            estimatedCompanies: existingBatch.estimatedCompanies ?? null,
+            estimatedCostUsd: existingBatch.estimatedCostUsd != null ? Number(existingBatch.estimatedCostUsd) : null,
+            message: `Approval required. Approve via POST /api/batches/${existingBatch.id}/approve or reject via POST /api/batches/${existingBatch.id}/reject.`,
+          });
+        }
         const progress = await storage.getBatchProgress(existingBatch.id);
         const pendingJobs = (await storage.getJobsForBatch(existingBatch.id)).filter((j: any) => j.status === "pending");
         await addBatchJobs(pendingJobs.map((j: any) => ({ jobId: j.id, companyId: j.companyId, frameworkId: j.frameworkId, batchId: existingBatch.id, workspaceId, skipFetch: existingBatch.scoreOnly === true })), workspaceId, existingBatch.id);
@@ -1446,6 +1462,56 @@ apiRouter.post("/analyze", async (req: Request, res: Response) => {
       }
     }
 
+    // ─── Spend guard (pre-flight approval gate) ─────────────────────────────
+    // The job list is now resolved (company count known) and NOTHING has been
+    // enqueued yet. If the batch exceeds the company-count OR projected-cost
+    // threshold, hold it in `awaiting_approval` instead of running it: persist the
+    // estimates, create the (pending) jobs so approval only needs to enqueue them,
+    // enqueue nothing, and tell the caller approval is required. Launch-time gate
+    // only — no change to scoring, the arbiter, prompts, or concurrency. Both
+    // thresholds are env-configurable and either one tripping holds the batch.
+    {
+      const fwMeasures = await storage.getFrameworkMeasures(frameworkId);
+      const guard = await evaluateSpendGuard({
+        frameworkId,
+        companyCount: companies.length,
+        measureCount: fwMeasures.length,
+      });
+      if (guard.tripped) {
+        const heldBatch = await storage.createAwaitingApprovalBatchRun(
+          workspaceId,
+          frameworkId,
+          companies.length,
+          {
+            listId,
+            scoreOnly: scoreOnly === true,
+            estimatedCompanies: guard.estimatedCompanies,
+            estimatedCostUsd: guard.estimatedCostUsd,
+            reliability: reliability ? { runId: reliability.run.id, runKey: reliability.run.runKey, testCycleId, batteryLabel, deploymentFingerprint: requestedFingerprint ?? liveFingerprint } : undefined,
+          },
+        );
+        // Create pending jobs now; enqueue NONE. Approval enqueues them later.
+        const heldJobsData = companies.map((c) => ({ workspaceId, batchId: heldBatch.id, companyId: c.id, companyName: c.name, frameworkId }));
+        await storage.createAnalysisJobs(heldJobsData);
+        console.warn(`[SpendGuard] batch ${heldBatch.id} HELD awaiting_approval: ${guard.reason} (companies=${guard.estimatedCompanies}, projected=$${guard.estimatedCostUsd}, measures=${guard.measureCount}, perCell=$${guard.avgCostPerCell})`);
+        return res.status(202).json({
+          success: false,
+          approvalRequired: true,
+          adopted,
+          batchId: heldBatch.id,
+          status: "awaiting_approval",
+          runKey: reliability?.run.runKey ?? null,
+          estimatedCompanies: guard.estimatedCompanies,
+          estimatedCostUsd: guard.estimatedCostUsd,
+          measureCount: guard.measureCount,
+          avgCostPerCell: guard.avgCostPerCell,
+          thresholds: { maxCompanies: guard.maxCompanies, maxUsd: guard.maxUsd },
+          reason: guard.reason,
+          message: `Approval required: ${guard.reason}. Approve via POST /api/batches/${heldBatch.id}/approve or reject via POST /api/batches/${heldBatch.id}/reject.`,
+        });
+      }
+    }
+
     const batch = await storage.createBatchRun(
       workspaceId,
       frameworkId,
@@ -1467,6 +1533,88 @@ apiRouter.post("/analyze", async (req: Request, res: Response) => {
     await addBatchJobs(queueJobs, workspaceId, batch.id);
 
     res.json({ success: true, adopted, runKey: reliability?.run.runKey ?? null, batchId: batch.id, scoreOnly: scoreOnly === true, totalJobs: companies.length });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ─── Spend-guard approval endpoints ──────────────────────────────────────────
+// A batch held by the spend guard in `awaiting_approval` is resolved here. Approve
+// flips it to `running` and enqueues its already-created (pending) jobs; reject
+// cancels it. Both are workspace-scoped and only act on an awaiting_approval batch.
+
+apiRouter.post("/batches/:id/approve", async (req: Request, res: Response) => {
+  try {
+    const { workspaceId } = getSessionContext(req);
+    const batchId = Number(req.params.id);
+    if (!Number.isInteger(batchId)) return res.status(400).json({ error: "Invalid batch id" });
+
+    const existing = await storage.getBatchRunById(batchId, workspaceId);
+    if (!existing) return res.status(404).json({ error: "Batch not found" });
+    if (existing.status !== "awaiting_approval") {
+      return res.status(409).json({ error: `Batch is not awaiting approval (status=${existing.status}).`, status: existing.status });
+    }
+
+    const approved = await storage.approveBatchRun(batchId, workspaceId);
+    if (!approved) {
+      // Lost a race (another approve/reject already moved it).
+      const now = await storage.getBatchRunById(batchId, workspaceId);
+      return res.status(409).json({ error: `Batch is no longer awaiting approval (status=${now?.status ?? "unknown"}).`, status: now?.status ?? null });
+    }
+
+    // Advance the linked reliability run exactly as the normal batch-create path does.
+    if (approved.reliabilityRunId) {
+      try {
+        await storage.updateReliabilityRunLifecycle(approved.reliabilityRunId, "running", { lastHeartbeatAt: new Date(), lastProgressAt: new Date() });
+        await storage.recordReliabilityAuditEvent({ workspaceId, runId: approved.reliabilityRunId, batchId, eventType: "creation", fromState: "awaiting_approval", toState: "running", reason: "spend-guard hold approved" });
+      } catch (e: any) {
+        console.warn(`[SpendGuard] reliability lifecycle advance failed for batch ${batchId}: ${e?.message || e}`);
+      }
+    }
+
+    // Enqueue the pending jobs created at hold time (enqueue only now).
+    const pendingJobs = (await storage.getJobsForBatch(batchId)).filter((j: any) => j.status === "pending");
+    const queueJobs = pendingJobs.map((j: any) => ({ jobId: j.id, companyId: j.companyId, frameworkId: j.frameworkId, batchId, workspaceId, skipFetch: approved.scoreOnly === true }));
+    await addBatchJobs(queueJobs, workspaceId, batchId);
+
+    console.warn(`[SpendGuard] batch ${batchId} APPROVED → running (${queueJobs.length} jobs enqueued)`);
+    return res.json({ success: true, batchId, status: "running", totalJobs: approved.totalJobs, enqueued: queueJobs.length });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+apiRouter.post("/batches/:id/reject", async (req: Request, res: Response) => {
+  try {
+    const { workspaceId } = getSessionContext(req);
+    const batchId = Number(req.params.id);
+    if (!Number.isInteger(batchId)) return res.status(400).json({ error: "Invalid batch id" });
+    const reason = typeof req.body?.reason === "string" && req.body.reason.trim() ? req.body.reason.trim() : "rejected at spend-guard approval";
+
+    const existing = await storage.getBatchRunById(batchId, workspaceId);
+    if (!existing) return res.status(404).json({ error: "Batch not found" });
+    if (existing.status !== "awaiting_approval") {
+      return res.status(409).json({ error: `Batch is not awaiting approval (status=${existing.status}).`, status: existing.status });
+    }
+
+    const rejected = await storage.rejectBatchRun(batchId, workspaceId, reason);
+    if (!rejected) {
+      const now = await storage.getBatchRunById(batchId, workspaceId);
+      return res.status(409).json({ error: `Batch is no longer awaiting approval (status=${now?.status ?? "unknown"}).`, status: now?.status ?? null });
+    }
+
+    // Keep a linked reliability run consistent: mark it cancelled/rejected too.
+    if (rejected.reliabilityRunId) {
+      try {
+        await storage.updateReliabilityRunLifecycle(rejected.reliabilityRunId, "cancelled", { acceptanceState: "rejected", rejectionReason: reason, terminalAt: new Date() });
+        await storage.recordReliabilityAuditEvent({ workspaceId, runId: rejected.reliabilityRunId, batchId, eventType: "cancellation", fromState: "awaiting_approval", toState: "cancelled", reason });
+      } catch (e: any) {
+        console.warn(`[SpendGuard] reliability lifecycle cancel failed for batch ${batchId}: ${e?.message || e}`);
+      }
+    }
+
+    console.warn(`[SpendGuard] batch ${batchId} REJECTED → cancelled (${reason})`);
+    return res.json({ success: true, batchId, status: "cancelled", reason });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }

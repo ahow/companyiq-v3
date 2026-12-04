@@ -1,4 +1,4 @@
-import { pgTable, serial, text, integer, boolean, timestamp, real, jsonb, uniqueIndex, index, doublePrecision, uuid, customType } from "drizzle-orm/pg-core";
+import { pgTable, serial, text, integer, boolean, timestamp, real, jsonb, uniqueIndex, index, doublePrecision, numeric, uuid, customType } from "drizzle-orm/pg-core";
 import { relations, sql } from "drizzle-orm";
 
 // ─── Users & Workspaces ─────────────────────────────────────────────────────
@@ -535,7 +535,12 @@ export const batchRuns = pgTable("batch_runs", {
   deploymentFingerprint: jsonb("deployment_fingerprint"),
   frameworkId: integer("framework_id").references(() => frameworks.id).notNull(),
   listId: integer("list_id").references(() => companyLists.id),
-  status: text("status").notNull().default("running"), // running | completed | cancelled
+  status: text("status").notNull().default("running"), // running | completed | cancelled | awaiting_approval (spend-guard pre-flight hold)
+  // Spend guard (pre-flight approval gate): populated only when a batch is held in
+  // `awaiting_approval` so the approver sees what they are approving. Nullable —
+  // normal (under-threshold) batches leave these NULL.
+  estimatedCompanies: integer("estimated_companies"),
+  estimatedCostUsd: numeric("estimated_cost_usd"),
   totalJobs: integer("total_jobs").notNull().default(0),
   completedJobs: integer("completed_jobs").notNull().default(0),
   failedJobs: integer("failed_jobs").notNull().default(0),

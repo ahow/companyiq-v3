@@ -595,6 +595,11 @@ export async function initializeDatabase(): Promise<void> {
     await db.execute(sql`ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS acceptance_state TEXT NOT NULL DEFAULT 'pending'`);
     await db.execute(sql`ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS artifact_id TEXT`);
     await db.execute(sql`ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS rejection_reason TEXT`);
+    // Spend guard (pre-flight approval gate): estimates persisted when a batch is
+    // held in status='awaiting_approval'. status is free-text TEXT (no enum), so
+    // the new 'awaiting_approval' value needs no type change. Idempotent.
+    await db.execute(sql`ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS estimated_companies INTEGER`);
+    await db.execute(sql`ALTER TABLE batch_runs ADD COLUMN IF NOT EXISTS estimated_cost_usd NUMERIC`);
     await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS batch_runs_run_key_idx ON batch_runs(run_key) WHERE run_key IS NOT NULL`);
     await db.execute(sql`CREATE INDEX IF NOT EXISTS batch_runs_reliability_run_idx ON batch_runs(reliability_run_id)`);
 
