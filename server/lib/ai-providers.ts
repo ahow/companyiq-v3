@@ -230,12 +230,21 @@ function recordLlmPaidCall(f: {
   measureId?: string | null;
   retryCount?: number;
 }): void {
+  // Stage tagging fix: record the TRUE pipeline stage, not a hardcoded value.
+  // callType defaults to "scoring" for every scoring call, so passing it as the
+  // stage stamped stage='scoring' on essentially every LLM row regardless of
+  // where in the pipeline the call actually happened (discovery / fetch / analyze
+  // / score-write, set via setDiagStage). Prefer the live diag-context stage; fall
+  // back to callType only for LLM calls made OUTSIDE a pipeline diag scope (e.g.
+  // framework-builder calls) so those keep a meaningful label. role
+  // (primary/fallback) is recorded separately and is unaffected.
+  const pipelineStage = getDiagContext()?.stage ?? null;
   recordPaidCall({
     callKind: "llm",
     provider: f.provider,
     model: f.model,
     role: f.role,
-    stage: f.callType,
+    stage: pipelineStage ?? f.callType,
     measureId: f.measureId ?? null,
     rawUsage: f.raw,
     retryCount: f.retryCount ?? 0,
