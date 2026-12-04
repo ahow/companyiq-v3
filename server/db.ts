@@ -1234,6 +1234,19 @@ export async function initializeDatabase(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_provider_failure_events_batch
       ON provider_failure_events(batch_id, provider)
     `);
+    // ─── Cascade failure recording (BRANCH A) ──────────────────────────
+    // Additive, backward-compatible columns so a cascade stage failure
+    // (primary/secondary grader OR tie-breaker arbiter) can be persisted as a
+    // first-class per-cell record. All NULLABLE — a failure without full
+    // context still records cleanly. Never drop/rename existing columns.
+    await db.execute(sql`ALTER TABLE provider_failure_events ADD COLUMN IF NOT EXISTS company_id INTEGER`);
+    await db.execute(sql`ALTER TABLE provider_failure_events ADD COLUMN IF NOT EXISTS framework_id INTEGER`);
+    await db.execute(sql`ALTER TABLE provider_failure_events ADD COLUMN IF NOT EXISTS stage TEXT`);
+    await db.execute(sql`ALTER TABLE provider_failure_events ADD COLUMN IF NOT EXISTS run_tag TEXT`);
+    await db.execute(sql`
+      CREATE INDEX IF NOT EXISTS idx_provider_failure_events_cell
+      ON provider_failure_events(company_id, framework_id, measure_id)
+    `);
     // Add metadata column to system_alerts for structured pause state
     await db.execute(sql`ALTER TABLE system_alerts ADD COLUMN IF NOT EXISTS metadata JSONB`);
 

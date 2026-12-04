@@ -3,6 +3,7 @@ import { coerceDataPatterns } from "./framework-data-patterns.js";
 import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider, isUnscoredSentinel, experimentNoFallbackEnabled } from "./ai-providers.js";
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
+import { recordCascadeFailure } from "./cascade-failure-recorder.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
 import { buildEvidencePacksForCategory, buildNonBm25EvidencePacks, buildEvidencePackForMeasure, computePreferredAnnualUrl, chunkDocuments, tokenize, buildBM25Index, bm25Score, deriveTopicTerms, computeCorpusTopicStats, applyChunkSanityGate, setShortTokenAllowlist, type EvidencePack, type Chunk, type ChunkSanityResult } from "./passage-retrieval.js";
 import type { IssuerProfile } from "./issuer-profile.js";
@@ -5726,8 +5727,21 @@ export async function runCascadeStage<T>(args: {
   // A1 (fail-loud override, tests / explicit callers). When true, the stage never
   // falls back even if `fallback` is non-null.
   noFallback?: boolean;
+  // BRANCH A (cascade failure recording): fires ONCE when the stage fails LOUD —
+  // i.e. the error is about to propagate out of this stage and is NOT a lifecycle
+  // cancellation. Two loud-failure points: (a) no fallback (or fallback
+  // suppressed), and (b) the fallback attempt itself failed. The caller uses this
+  // to persist a first-class per-cell failure record + raise an alert. It must
+  // never alter the throw/fail-loud behaviour, so it is invoked best-effort and
+  // its own errors are swallowed; `provider` is the provider that actually failed.
+  onStageFailure?: (info: { role: string; provider: string; error: any }) => void;
 }): Promise<T> {
-  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback, onProvider, noFallback } = args;
+  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback, onProvider, noFallback, onStageFailure } = args;
+  const notifyStageFailure = (failedProvider: string, error: any): void => {
+    // Best-effort: recording/alerting must never break scoring's fail-loud path.
+    try { onStageFailure?.({ role, provider: failedProvider, error }); }
+    catch { /* swallow — alerting can never break scoring */ }
+  };
   try {
     const value = await withStageTimeout(run(provider), provider, stageTimeoutMs);
     onProvider?.(provider);
@@ -5742,16 +5756,25 @@ export async function runCascadeStage<T>(args: {
     // here and fell back anyway. Now the stage fails loud, so the company is
     // aborted/excluded rather than graded by a substitute provider.
     const suppressFallback = noFallback || experimentNoFallbackEnabled() || scoringProviderPinnedEnabled();
-    if (!fallback || suppressFallback) throw err; // fallback disabled → fail-loud
+    if (!fallback || suppressFallback) {
+      notifyStageFailure(provider, err); // loud failure (a): no fallback available
+      throw err; // fallback disabled → fail-loud
+    }
     const why = err instanceof CascadeStageTimeoutError
       ? `timeout>${stageTimeoutMs}ms`
       : (err?.message || "error");
     onFallback?.({ role, from: provider, to: fallback, reason: String(why).slice(0, 160) });
     // Fallback attempt is itself timeout-bounded; if it also fails, that error
     // propagates (no invented results).
-    const value = await withStageTimeout(run(fallback), fallback, stageTimeoutMs);
-    onProvider?.(fallback);
-    return value;
+    try {
+      const value = await withStageTimeout(run(fallback), fallback, stageTimeoutMs);
+      onProvider?.(fallback);
+      return value;
+    } catch (fallbackErr: any) {
+      if (isLifecycleCancelled(fallbackErr)) throw fallbackErr; // cancellation, not a provider failure
+      notifyStageFailure(fallback, fallbackErr); // loud failure (b): fallback also failed
+      throw fallbackErr;
+    }
   }
 }
 
@@ -5950,16 +5973,35 @@ async function scoreWithCascade(opts: {
   let actualPrimary = primary;
   let actualSecondary = secondary;
   let actualArbiter = arbiter;
+  // BRANCH A (cascade failure recording + alerts): when a cascade stage fails
+  // LOUD for this cell (no fallback, or the fallback also failed — see
+  // runCascadeStage), persist a first-class per-cell record into
+  // provider_failure_events AND raise an alert. This is fire-and-forget and
+  // best-effort: it must NEVER change the verdict or the fail-loud propagation
+  // (the stage's error still throws and the cell is marked failed — there is no
+  // silent single-grader fallback). recordCascadeFailure never throws.
+  const runTag = (process.env.LLM_USAGE_TAG || "").trim() || null;
+  const onStageFailure = (info: { role: string; provider: string; error: any }): void => {
+    void recordCascadeFailure({
+      provider: info.provider,
+      error: info.error,
+      stage: info.role,
+      companyId: companyId ?? null,
+      frameworkId: framework?.id ?? null,
+      measureId: measure.measureId ?? null,
+      runTag,
+    });
+  };
   const [stage1, stage2] = await Promise.all([
     runCascadeStage({
       provider: primary, fallback: primaryFallback, role: "primary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-      onProvider: (p) => { actualPrimary = p; },
+      onProvider: (p) => { actualPrimary = p; }, onStageFailure,
     }),
     runCascadeStage({
       provider: secondary, fallback: secondaryFallback, role: "secondary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-      onProvider: (p) => { actualSecondary = p; },
+      onProvider: (p) => { actualSecondary = p; }, onStageFailure,
     }),
   ]);
 
@@ -6020,7 +6062,7 @@ async function scoreWithCascade(opts: {
   const stage3 = await runCascadeStage({
     provider: arbiter, fallback: arbiterFallback, role: "arbiter",
     stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-    onProvider: (p) => { actualArbiter = p; },
+    onProvider: (p) => { actualArbiter = p; }, onStageFailure,
   });
   const s3 = stage3.score;
 
