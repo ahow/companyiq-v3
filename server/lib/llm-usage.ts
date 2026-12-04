@@ -121,6 +121,27 @@ const DEFAULT_PRICE_TABLE: PriceTable = {
   // OpenAI GPT-5 — public list price estimate ($1.25 in / $10.00 out per 1M
   // tokens). Override via LLM_PRICE_TABLE_JSON for negotiated rates.
   "gpt-5": { inputPerMillion: 1.25, outputPerMillion: 10.0 },
+  // OpenAI GPT-5-mini — BUGFIX: without this entry "gpt-5-mini" (and the routed
+  // "openai/gpt-5-mini" used by the arbiter) resolved via longest-substring to the
+  // "gpt-5" key above and was charged at FULL gpt-5 rates ($1.25/$10.00) — ~5x too
+  // high. This more-specific key wins by longest-substring. OpenAI published list
+  // price: $0.25/1M input, $2.00/1M output.
+  // Source: https://developers.openai.com/api/docs/models/gpt-5-mini
+  "gpt-5-mini": { inputPerMillion: 0.25, outputPerMillion: 2.0 },
+  // OpenAI GPT-4o — had NO entry, so every provider=openai call (model "gpt-4o")
+  // recorded $0 (unknown model → null cost). OpenAI published list price:
+  // $2.50/1M input, $10.00/1M output. Source: https://openai.com/api/pricing
+  "gpt-4o": { inputPerMillion: 2.5, outputPerMillion: 10.0 },
+  // OpenAI GPT-4o-mini — had NO entry, so "gpt-4o-mini" calls recorded $0. This
+  // key is longer/more-specific than "gpt-4o", so longest-substring resolves
+  // "gpt-4o-mini" here, not to the "gpt-4o" entry above. Published list price:
+  // $0.15/1M input, $0.60/1M output. Source: https://openai.com/api/pricing
+  "gpt-4o-mini": { inputPerMillion: 0.15, outputPerMillion: 0.6 },
+  // MiniMax — had NO entry, so "MiniMax-Text-01" (normalised "minimax-text-01")
+  // recorded $0. This key matches it by substring. OpenRouter list price for
+  // minimax/minimax-01: $0.20/1M input, $1.10/1M output.
+  // Source: https://openrouter.ai/minimax/minimax-01
+  "minimax": { inputPerMillion: 0.2, outputPerMillion: 1.1 },
 };
 
 let cachedTable: PriceTable | null = null;

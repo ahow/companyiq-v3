@@ -245,3 +245,62 @@ test("lookupPrice resolves mistral-medium to its own price, not the generic mist
     resetPriceTableCache();
   }
 });
+
+// ─── Cost-ledger pricing fix: gpt-5-mini / gpt-4o / gpt-4o-mini / minimax ─────
+// Regression guards for the default-table pricing fix. These exercise the REAL
+// default table (no env override), so they lock the shipped built-in prices.
+
+test("default table: gpt-5-mini is NOT charged at full gpt-5 rates (5x bug fix)", () => {
+  const prev = process.env.LLM_PRICE_TABLE_JSON;
+  delete process.env.LLM_PRICE_TABLE_JSON;
+  try {
+    resetPriceTableCache();
+    const table = loadPriceTable();
+    // Both the direct "gpt-5-mini" and the arbiter's routed "openai/gpt-5-mini"
+    // must resolve to the mini rates ($0.25/$2.00), NOT the gpt-5 rates
+    // ($1.25/$10.00) they fell through to before this fix.
+    for (const m of ["gpt-5-mini", "openai/gpt-5-mini"]) {
+      const p = lookupPrice(m, table);
+      assert.ok(p, `${m} should be priced`);
+      assert.ok(Math.abs((p?.inputPerMillion ?? -1) - 0.25) < 1e-9, `${m} input`);
+      assert.ok(Math.abs((p?.outputPerMillion ?? -1) - 2.0) < 1e-9, `${m} output`);
+    }
+    // Full gpt-5 itself is unchanged.
+    const full = lookupPrice("gpt-5", table);
+    assert.ok(Math.abs((full?.inputPerMillion ?? -1) - 1.25) < 1e-9);
+    assert.ok(Math.abs((full?.outputPerMillion ?? -1) - 10.0) < 1e-9);
+  } finally {
+    if (prev === undefined) delete process.env.LLM_PRICE_TABLE_JSON;
+    else process.env.LLM_PRICE_TABLE_JSON = prev;
+    resetPriceTableCache();
+  }
+});
+
+test("default table: gpt-4o, gpt-4o-mini and minimax are priced (were $0)", () => {
+  const prev = process.env.LLM_PRICE_TABLE_JSON;
+  delete process.env.LLM_PRICE_TABLE_JSON;
+  try {
+    resetPriceTableCache();
+    const table = loadPriceTable();
+    const gpt4o = lookupPrice("gpt-4o", table);
+    assert.ok(Math.abs((gpt4o?.inputPerMillion ?? -1) - 2.5) < 1e-9);
+    assert.ok(Math.abs((gpt4o?.outputPerMillion ?? -1) - 10.0) < 1e-9);
+    // Longest-substring must resolve gpt-4o-mini to its own (cheaper) entry,
+    // never to the gpt-4o entry above.
+    const mini = lookupPrice("gpt-4o-mini", table);
+    assert.ok(Math.abs((mini?.inputPerMillion ?? -1) - 0.15) < 1e-9);
+    assert.ok(Math.abs((mini?.outputPerMillion ?? -1) - 0.6) < 1e-9);
+    // MiniMax-Text-01 normalises to "minimax-text-01" and matches "minimax".
+    const mm = lookupPrice("MiniMax-Text-01", table);
+    assert.ok(mm, "MiniMax-Text-01 should be priced");
+    assert.ok(Math.abs((mm?.inputPerMillion ?? -1) - 0.2) < 1e-9);
+    assert.ok(Math.abs((mm?.outputPerMillion ?? -1) - 1.1) < 1e-9);
+    // A known-cost computation sanity check (cost is no longer null).
+    const c = computeCost({ promptTokens: 1_000_000, completionTokens: 1_000_000, totalTokens: 2_000_000 }, "gpt-4o-mini", table);
+    assert.ok(Math.abs((c.totalCostUsd ?? -1) - 0.75) < 1e-9);
+  } finally {
+    if (prev === undefined) delete process.env.LLM_PRICE_TABLE_JSON;
+    else process.env.LLM_PRICE_TABLE_JSON = prev;
+    resetPriceTableCache();
+  }
+});
