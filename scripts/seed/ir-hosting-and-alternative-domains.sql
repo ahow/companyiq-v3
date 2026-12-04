@@ -26,10 +26,10 @@
 --            COALESCE(intake_artefact, '{}'::jsonb),
 --            '{scopeConfig,sharedIrHosts}',
 --            COALESCE(intake_artefact->'scopeConfig'->'sharedIrHosts', '[]'::jsonb)
---              || '["q4cdn.com"]'::jsonb,
+--              || '["q4cdn.com", "gcs-web.com"]'::jsonb,
 --            true)
 --    WHERE id = :fw_id
---      AND NOT (COALESCE(intake_artefact->'scopeConfig'->'sharedIrHosts', '[]'::jsonb) @> '["q4cdn.com"]'::jsonb);
+--      AND NOT (COALESCE(intake_artefact->'scopeConfig'->'sharedIrHosts', '[]'::jsonb) @> '["q4cdn.com", "gcs-web.com"]'::jsonb);
 
 -- ── 2) Alternative / subsidiary own-domains ────────────────────────────────────
 -- UniCredit alternative domain unicreditgroup.eu and Meta alternative domain

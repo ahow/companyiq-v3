@@ -20,13 +20,27 @@ import {
 import { classifyProvenance } from "./provenance.js";
 
 // Framework-level DATA (mock). Would come from framework config / rows.
-const sharedIrHosts = ["q4cdn.com"];
+const sharedIrHosts = ["q4cdn.com", "gcs-web.com"];
 const alternativeDomains = ["unicreditgroup.eu", "atmeta.com"];
 
 // ── (a) shared IR host NOT own-disclosure by whole-domain alone ───────────────
 test("(a) q4cdn.com is recognised as a shared IR host", () => {
   assert.equal(isSharedIrHost("https://s24.q4cdn.com/123/files/report.pdf", sharedIrHosts), true);
   assert.equal(isSharedIrHost("q4cdn.com", sharedIrHosts), true);
+});
+
+test("(a) gcs-web.com is recognised as a shared IR host (Item 7e)", () => {
+  // Two production companies had gcs-web.com (a third-party IR-hosting/aggregator
+  // domain that serves many issuers under per-issuer subdomains, e.g.
+  // neurocrine.gcs-web.com, targaresources.gcs-web.com) wrongly stored as their
+  // own domain. It must be recognised as a shared IR host so the whole-domain
+  // rule never promotes it to own-disclosure.
+  assert.equal(isSharedIrHost("https://neurocrine.gcs-web.com/investors/sec-filings", sharedIrHosts), true);
+  assert.equal(isSharedIrHost("gcs-web.com", sharedIrHosts), true);
+  assert.equal(
+    decideSharedIrHost({ hostOrUrl: "https://targaresources.gcs-web.com/x/doc.pdf", sharedIrHosts }),
+    "reject-shared-unverified",
+  );
 });
 
 test("(a) a doc on q4cdn.com is NOT own-disclosure by whole-domain alone", () => {

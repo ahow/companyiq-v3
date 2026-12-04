@@ -2700,7 +2700,7 @@ function buildInvestorRelationsQueries(
 // so they must NEVER be treated as a company's primary domain. Matched as a
 // suffix so all subdomains (s1.q4cdn.com, s206.q4cdn.com, ...) are covered.
 const SHARED_HOST_SUFFIXES = [
-  "q4cdn.com", "q4web.com", "q4inc.com",
+  "q4cdn.com", "q4web.com", "q4inc.com", "gcs-web.com",
   "s3.amazonaws.com", "amazonaws.com", "cloudfront.net",
   "sharepoint.com", "blob.core.windows.net", "windows.net",
   "googleusercontent.com", "storage.googleapis.com", "firebasestorage.googleapis.com",
