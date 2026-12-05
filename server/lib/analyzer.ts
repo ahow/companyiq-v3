@@ -4,6 +4,7 @@ import { completeWithFallback, completeScoring, getProvider, getIndependentTieBr
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
 import { recordCascadeFailure, recordCascadeFallbackUsed } from "./cascade-failure-recorder.js";
+import { getDiagContext } from "./diag-context.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
 import { buildEvidencePacksForCategory, buildNonBm25EvidencePacks, buildEvidencePackForMeasure, computePreferredAnnualUrl, chunkDocuments, tokenize, buildBM25Index, bm25Score, deriveTopicTerms, computeCorpusTopicStats, applyChunkSanityGate, setShortTokenAllowlist, type EvidencePack, type Chunk, type ChunkSanityResult } from "./passage-retrieval.js";
 import type { IssuerProfile } from "./issuer-profile.js";
@@ -5559,6 +5560,28 @@ async function scoreSingleMeasurePass(opts: {
   }
 }
 
+// #93 follow-up: resolve the job_id / batch_id to stamp on provider_failure_events
+// rows written from the analyzer path. The ids come from the per-job diagnostic
+// context (AsyncLocalStorage), which the worker (worker.ts) and the child-job
+// runner (job-child.ts) populate once per job claim. Reading it here keeps the
+// scoring hot path free of extra params while still attributing every failure
+// event to its originating job/batch. Fail open: when no context is active (direct
+// callers, harnesses, unit tests) both ids resolve to null and the event row is
+// written with NULL ids rather than throwing.
+export function resolveFailureEventIds(): { jobId: number | null; batchId: number | null } {
+  try {
+    const diag = getDiagContext();
+    return {
+      jobId: diag?.jobId ?? null,
+      batchId: diag?.batchId ?? null,
+    };
+  } catch {
+    // getDiagContext never throws today, but belt-and-braces: a failure to read
+    // the context must never break scoring — degrade to NULL attribution.
+    return { jobId: null, batchId: null };
+  }
+}
+
 // ─── Ensemble Scoring ────────────────────────────────────────────────────────
 
 async function scoreWithEnsemble(opts: {
@@ -5993,6 +6016,14 @@ async function scoreWithCascade(opts: {
   // (the stage's error still throws and the cell is marked failed — there is no
   // silent single-grader fallback). recordCascadeFailure never throws.
   const runTag = (process.env.LLM_USAGE_TAG || "").trim() || null;
+  // #93 follow-up: resolve job_id/batch_id for provider_failure_events from the
+  // per-job diagnostic context (AsyncLocalStorage, set once per job CLAIM in
+  // worker.ts / job-child.ts — the codebase's existing "without threading params"
+  // correlation mechanism). This runs deep inside the scoring hot path, so a job
+  // on the worker path sees its own ids; harness/direct callers with no active
+  // context resolve to null and the row is written with NULL ids (fail open —
+  // never throws). See resolveFailureEventIds.
+  const { jobId: failureJobId, batchId: failureBatchId } = resolveFailureEventIds();
   const onStageFailure = (info: { role: string; provider: string; error: any }): void => {
     void recordCascadeFailure({
       provider: info.provider,
@@ -6002,6 +6033,8 @@ async function scoreWithCascade(opts: {
       frameworkId: framework?.id ?? null,
       measureId: measure.measureId ?? null,
       runTag,
+      jobId: failureJobId,
+      batchId: failureBatchId,
     });
   };
   // BRANCH A (review #93): a stage that succeeds on its same-model fallback route
@@ -6019,6 +6052,8 @@ async function scoreWithCascade(opts: {
       frameworkId: framework?.id ?? null,
       measureId: measure.measureId ?? null,
       runTag,
+      jobId: failureJobId,
+      batchId: failureBatchId,
     });
   };
   const [stage1, stage2] = await Promise.all([
