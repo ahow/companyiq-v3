@@ -16,6 +16,7 @@ import { fileURLToPath } from "url";
 import { capDocumentText } from "./doc-size-guard";
 import { extractionRetryFallback, extractionRetryBudget } from "./scoring-fix-flags.js";
 import { mayRetryExtraction } from "./retrieval-funnel.js";
+import { classifyFetchError, computeBackoffDelay } from "./fetch-retry-policy.js";
 import {
   isCreditExhaustionError,
   recordCreditExhaustion,
@@ -169,6 +170,9 @@ const FETCH_TIMEOUT = parseInt(process.env.FETCH_TIMEOUT_MS || "40000", 10); // 
 const FETCH_TIMEOUT_BINARY = parseInt(process.env.FETCH_TIMEOUT_BINARY_MS || "25000", 10); // 25s: fail fast on WAF-hung PDFs so the browser-PDF fallback fits inside PER_DOCUMENT_TIMEOUT_MS
 const MAX_RETRIES = 2;
 const RETRY_DELAY_BASE = 2000;
+// Item 11e fix #1: cap the exponential backoff so a high attempt index cannot
+// blow the per-document time budget.
+const RETRY_DELAY_MAX = parseInt(process.env.RETRY_DELAY_MAX_MS || "30000", 10);
 
 // ─── In-Memory Content Cache ─────────────────────────────────────────────────
 
@@ -355,11 +359,21 @@ async function fetchWithRetry(
       };
     } catch (error: any) {
       lastError = error;
+      // Item 11e fix #1: do not burn the attempt budget on hard client errors
+      // (404/401/403/410/…). Only transient failures (timeouts, 429, 5xx,
+      // connection resets) are worth retrying.
+      const klass = classifyFetchError(error);
+      if (!klass.retryable) {
+        break;
+      }
       if (attempt < maxAttempts - 1) {
-        // Randomized jitter delay to avoid rate-limit fingerprinting
-        const baseDelay = RETRY_DELAY_BASE * Math.pow(2, attempt);
-        const jitter = Math.floor(Math.random() * 1500);
-        await new Promise((resolve) => setTimeout(resolve, baseDelay + jitter));
+        // Capped exponential backoff with full jitter.
+        const delay = computeBackoffDelay(attempt, {
+          baseMs: RETRY_DELAY_BASE,
+          capMs: RETRY_DELAY_MAX,
+          jitterMaxMs: 1500,
+        });
+        await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
   }
