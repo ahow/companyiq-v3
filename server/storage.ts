@@ -1909,6 +1909,85 @@ export async function createBatchRun(workspaceId: number, frameworkId: number, t
   }
 }
 
+// ─── Spend guard (pre-flight approval gate) ─────────────────────────────────
+
+/**
+ * Create a batch_runs row HELD in `awaiting_approval` for the spend guard. Unlike
+ * createBatchRun this does NOT supersede/cancel a running batch and does NOT set
+ * status='running' — the batch is parked until approved. The caller still creates
+ * the (pending) analysis_jobs so approval only needs to enqueue them. Estimates
+ * are persisted so the approver sees exactly what they are approving.
+ */
+export async function createAwaitingApprovalBatchRun(
+  workspaceId: number,
+  frameworkId: number,
+  totalJobs: number,
+  opts: {
+    listId?: number;
+    scoreOnly?: boolean;
+    estimatedCompanies: number;
+    estimatedCostUsd: number;
+    reliability?: { runId: number; runKey: string; testCycleId: string; batteryLabel: string; deploymentFingerprint: DeploymentFingerprint };
+  },
+) {
+  const effectiveDeploymentFingerprint =
+    opts.reliability?.deploymentFingerprint ?? deploymentFingerprintFromEnvironment();
+  const [batch] = await db.insert(schema.batchRuns).values({
+    workspaceId,
+    reliabilityRunId: opts.reliability?.runId,
+    runKey: opts.reliability?.runKey,
+    testCycleId: opts.reliability?.testCycleId,
+    batteryLabel: opts.reliability?.batteryLabel,
+    deploymentFingerprint: effectiveDeploymentFingerprint,
+    frameworkId,
+    listId: opts.listId,
+    totalJobs,
+    scoreOnly: opts.scoreOnly ?? false,
+    status: "awaiting_approval",
+    estimatedCompanies: opts.estimatedCompanies,
+    estimatedCostUsd: String(opts.estimatedCostUsd),
+    acceptanceState: "pending",
+  }).returning();
+  return batch;
+}
+
+/**
+ * Approve a held batch: flip `awaiting_approval` → `running` (workspace-scoped,
+ * only from awaiting_approval so it is idempotent and cannot resurrect a
+ * cancelled/completed batch). Returns the updated row, or null if nothing matched.
+ * The caller enqueues the batch's pending jobs after a successful flip.
+ */
+export async function approveBatchRun(batchId: number, workspaceId: number) {
+  const now = new Date();
+  const [batch] = await db.update(schema.batchRuns)
+    .set({ status: "running", startedAt: now, lastHeartbeatAt: now, lastProgressAt: now })
+    .where(and(
+      eq(schema.batchRuns.id, batchId),
+      eq(schema.batchRuns.workspaceId, workspaceId),
+      eq(schema.batchRuns.status, "awaiting_approval"),
+    ))
+    .returning();
+  return batch ?? null;
+}
+
+/**
+ * Reject a held batch: flip `awaiting_approval` → `cancelled` (workspace-scoped,
+ * only from awaiting_approval). Returns the updated row, or null if nothing
+ * matched. No jobs were ever enqueued, so there is nothing to purge.
+ */
+export async function rejectBatchRun(batchId: number, workspaceId: number, reason = "rejected at spend-guard approval") {
+  const now = new Date();
+  const [batch] = await db.update(schema.batchRuns)
+    .set({ status: "cancelled", completedAt: now, terminalAt: now, acceptanceState: "rejected", rejectionReason: reason })
+    .where(and(
+      eq(schema.batchRuns.id, batchId),
+      eq(schema.batchRuns.workspaceId, workspaceId),
+      eq(schema.batchRuns.status, "awaiting_approval"),
+    ))
+    .returning();
+  return batch ?? null;
+}
+
 export async function getActiveBatchRun(workspaceId: number) {
   const [batch] = await db
     .select()
