@@ -3,7 +3,7 @@ import { coerceDataPatterns } from "./framework-data-patterns.js";
 import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider, isUnscoredSentinel, experimentNoFallbackEnabled } from "./ai-providers.js";
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
-import { recordCascadeFailure } from "./cascade-failure-recorder.js";
+import { recordCascadeFailure, recordCascadeFallbackUsed } from "./cascade-failure-recorder.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
 import { buildEvidencePacksForCategory, buildNonBm25EvidencePacks, buildEvidencePackForMeasure, computePreferredAnnualUrl, chunkDocuments, tokenize, buildBM25Index, bm25Score, deriveTopicTerms, computeCorpusTopicStats, applyChunkSanityGate, setShortTokenAllowlist, type EvidencePack, type Chunk, type ChunkSanityResult } from "./passage-retrieval.js";
 import type { IssuerProfile } from "./issuer-profile.js";
@@ -5735,8 +5735,16 @@ export async function runCascadeStage<T>(args: {
   // never alter the throw/fail-loud behaviour, so it is invoked best-effort and
   // its own errors are swallowed; `provider` is the provider that actually failed.
   onStageFailure?: (info: { role: string; provider: string; error: any }) => void;
+  // BRANCH A (review #93): fires ONCE when the stage SUCCEEDS on its same-model
+  // fallback route (the primary was down/timed out but the fallback answered).
+  // This is NOT a failure — the stage returns a value normally — but it lets the
+  // caller persist a first-class "fallback used" event so production quietly
+  // running on the fallback route is visible after the fact. Best-effort: invoked
+  // only after the fallback value is in hand, and its own errors are swallowed so
+  // it can never affect the returned score.
+  onStageFallbackUsed?: (info: { role: string; from: string; to: string; reason: string }) => void;
 }): Promise<T> {
-  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback, onProvider, noFallback, onStageFailure } = args;
+  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback, onProvider, noFallback, onStageFailure, onStageFallbackUsed } = args;
   const notifyStageFailure = (failedProvider: string, error: any): void => {
     // Best-effort: recording/alerting must never break scoring's fail-loud path.
     try { onStageFailure?.({ role, provider: failedProvider, error }); }
@@ -5769,6 +5777,10 @@ export async function runCascadeStage<T>(args: {
     try {
       const value = await withStageTimeout(run(fallback), fallback, stageTimeoutMs);
       onProvider?.(fallback);
+      // Fallback succeeded: record a first-class "fallback used" event (NOT a
+      // failure — the cell is scored). Best-effort; never affects the return value.
+      try { onStageFallbackUsed?.({ role, from: provider, to: fallback, reason: String(why).slice(0, 160) }); }
+      catch { /* swallow — telemetry can never break scoring */ }
       return value;
     } catch (fallbackErr: any) {
       if (isLifecycleCancelled(fallbackErr)) throw fallbackErr; // cancellation, not a provider failure
@@ -5992,16 +6004,33 @@ async function scoreWithCascade(opts: {
       runTag,
     });
   };
+  // BRANCH A (review #93): a stage that succeeds on its same-model fallback route
+  // records a first-class "fallback used" event (separate event type, NOT a
+  // failure) so production quietly running on the fallback route is visible after
+  // the fact. Fire-and-forget; never changes the verdict. recordCascadeFallbackUsed
+  // never throws and raises no alert.
+  const onStageFallbackUsed = (info: { role: string; from: string; to: string; reason: string }): void => {
+    void recordCascadeFallbackUsed({
+      stage: info.role,
+      from: info.from,
+      to: info.to,
+      reason: info.reason,
+      companyId: companyId ?? null,
+      frameworkId: framework?.id ?? null,
+      measureId: measure.measureId ?? null,
+      runTag,
+    });
+  };
   const [stage1, stage2] = await Promise.all([
     runCascadeStage({
       provider: primary, fallback: primaryFallback, role: "primary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-      onProvider: (p) => { actualPrimary = p; }, onStageFailure,
+      onProvider: (p) => { actualPrimary = p; }, onStageFailure, onStageFallbackUsed,
     }),
     runCascadeStage({
       provider: secondary, fallback: secondaryFallback, role: "secondary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-      onProvider: (p) => { actualSecondary = p; }, onStageFailure,
+      onProvider: (p) => { actualSecondary = p; }, onStageFailure, onStageFallbackUsed,
     }),
   ]);
 
@@ -6062,7 +6091,7 @@ async function scoreWithCascade(opts: {
   const stage3 = await runCascadeStage({
     provider: arbiter, fallback: arbiterFallback, role: "arbiter",
     stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-    onProvider: (p) => { actualArbiter = p; }, onStageFailure,
+    onProvider: (p) => { actualArbiter = p; }, onStageFailure, onStageFallbackUsed,
   });
   const s3 = stage3.score;
 

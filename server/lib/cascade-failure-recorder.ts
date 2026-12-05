@@ -267,3 +267,106 @@ async function raiseCascadeFailureAlert(
     return false;
   }
 }
+
+// ─── Fallback-used events (review #93, Andy) ──────────────────────────────────
+//
+// A cascade stage that SUCCEEDS on its same-model fallback route is NOT a failure
+// — the cell is scored normally — but production quietly running on the fallback
+// route is something we must be able to SEE after the fact. recordCascadeFallbackUsed
+// persists a first-class, separate event type into the SAME provider_failure_events
+// table, marked with failure_class = CASCADE_FALLBACK_EVENT_CLASS ("fallback_used")
+// so it is trivially distinguishable from real loud failures:
+//   failures:       SELECT ... WHERE failure_class <> 'fallback_used'
+//   fallback-used:  SELECT ... WHERE failure_class  = 'fallback_used'
+// It writes NO system alert (a successful fallback is informational, not an
+// incident) and is best-effort: it NEVER throws and NEVER changes scoring.
+//
+// (failure_class is a free-text column, so this needs no migration. If a dedicated
+//  event_type column is preferred later, this value is the single place to change.)
+
+/** Sentinel failure_class value marking a "fallback used (stage succeeded on its
+ *  same-model fallback)" event, so it is queryable as a separate event type and
+ *  excluded from failure queries. */
+export const CASCADE_FALLBACK_EVENT_CLASS = "fallback_used";
+
+export type RecordCascadeFallbackUsedOpts = {
+  /** Cascade stage role: "primary" | "secondary" | "arbiter". */
+  stage: string;
+  /** The configured provider that was down / timed out. */
+  from: string;
+  /** The same-model fallback provider that actually answered. */
+  to: string;
+  /** Why the primary route was abandoned (timeout / error message, already truncated). */
+  reason?: string;
+  companyId?: number | null;
+  frameworkId?: number | null;
+  measureId?: string | null;
+  runTag?: string | null;
+  jobId?: number | null;
+  batchId?: number | null;
+  deps?: { insertEvent?: InsertEventFn };
+};
+
+export type RecordCascadeFallbackUsedResult = {
+  recorded: boolean;
+  skippedReason?: string;
+};
+
+/**
+ * Record a "fallback used" event for a cell (a cascade stage that succeeded on its
+ * same-model fallback). Separate event type, NOT a failure. Safe to call
+ * fire-and-forget from the scoring hot path: NEVER throws, NEVER alerts, NEVER
+ * changes scoring. Gated by the same CASCADE_FAILURE_ALERT_ENABLED master switch
+ * as recording (it governs whether we persist cascade telemetry at all).
+ */
+export async function recordCascadeFallbackUsed(
+  opts: RecordCascadeFallbackUsedOpts,
+): Promise<RecordCascadeFallbackUsedResult> {
+  const result: RecordCascadeFallbackUsedResult = { recorded: false };
+  try {
+    if (!CASCADE_FAILURE_ALERT_ENABLED) {
+      result.skippedReason = "disabled";
+      return result;
+    }
+    const deps = opts.deps || {};
+    const stage = opts.stage || "unknown";
+    const from = opts.from || "unknown";
+    const to = opts.to || "unknown";
+    const detail = `fallback used: ${from} -> ${to}` + (opts.reason ? ` (${String(opts.reason).slice(0, 200)})` : "");
+    const row: CascadeFailureEventRow = {
+      // The event is attributed to the fallback provider that actually answered.
+      provider: to,
+      model: to,
+      failureClass: CASCADE_FALLBACK_EVENT_CLASS as any,
+      httpStatus: null,
+      errorMessage: detail,
+      companyId: opts.companyId ?? null,
+      frameworkId: opts.frameworkId ?? null,
+      stage,
+      measureId: opts.measureId ?? null,
+      runTag: opts.runTag ?? null,
+      jobId: opts.jobId ?? null,
+      batchId: opts.batchId ?? null,
+    };
+    try {
+      await (deps.insertEvent || defaultInsertEvent)(row);
+      result.recorded = true;
+    } catch (e: any) {
+      console.error(
+        `[cascade-failure-recorder] failed to persist fallback-used row ` +
+        `(stage=${stage} ${from}->${to} measure=${row.measureId ?? "-"}): ${e?.message || e}`,
+      );
+    }
+    // Informational log (not an error — the cell WAS scored, on the fallback route).
+    console.warn(
+      `[CASCADE-FALLBACK-USED] stage=${stage} from=${from} to=${to} ` +
+      `company=${row.companyId ?? "-"} framework=${row.frameworkId ?? "-"} ` +
+      `measure=${row.measureId ?? "-"} run_tag=${row.runTag ?? "-"}`,
+    );
+    return result;
+  } catch (e: any) {
+    try { console.error(`[cascade-failure-recorder] unexpected error in recordCascadeFallbackUsed (swallowed): ${e?.message || e}`); } catch { /* ignore */ }
+    result.skippedReason = result.skippedReason || "unexpected-error";
+    return result;
+  }
+}

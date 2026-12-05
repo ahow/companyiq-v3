@@ -25,6 +25,8 @@ import assert from "node:assert/strict";
 import { runCascadeStage } from "./analyzer.js";
 import {
   recordCascadeFailure,
+  recordCascadeFallbackUsed,
+  CASCADE_FALLBACK_EVENT_CLASS,
   cascadeFailureAlertKind,
   __resetCascadeFailureDedupForTests,
   type CascadeFailureEventRow,
@@ -333,3 +335,57 @@ test("integration: a lifecycle cancellation in a stage fires NO failure record",
 function tick(): Promise<void> {
   return new Promise((r) => setTimeout(r, 10));
 }
+
+// ─── Fallback-used events (review #93) ────────────────────────────────────────
+
+test("recordCascadeFallbackUsed persists a separate event type (not a failure), no alert", async () => {
+  const cap = makeCapture();
+  const res = await recordCascadeFallbackUsed({
+    stage: "primary", from: "deepseek", to: "openrouter", reason: "timeout>120000ms",
+    companyId: 7, frameworkId: 3, measureId: "M-FB", runTag: "run-x",
+    deps: { insertEvent: (row: CascadeFailureEventRow) => { cap.rows.push(row); } },
+  });
+  assert.equal(res.recorded, true);
+  assert.equal(cap.rows.length, 1, "exactly one fallback-used row persisted");
+  const row = cap.rows[0];
+  assert.equal(row.failureClass, CASCADE_FALLBACK_EVENT_CLASS, "marked as a separate event type");
+  assert.equal(row.failureClass, "fallback_used");
+  assert.equal(row.provider, "openrouter", "attributed to the provider that actually answered");
+  assert.equal(row.stage, "primary");
+  assert.equal(row.companyId, 7);
+  assert.equal(row.frameworkId, 3);
+  assert.equal(row.measureId, "M-FB");
+  assert.equal(row.runTag, "run-x");
+  assert.match(row.errorMessage, /deepseek -> openrouter/);
+  assert.equal(cap.alerts.length, 0, "a successful fallback raises NO alert");
+});
+
+test("runCascadeStage fires onStageFallbackUsed when a stage succeeds on its fallback", async () => {
+  const seen: { role: string; from: string; to: string }[] = [];
+  let calls = 0;
+  const value = await runCascadeStage<{ score: number }>({
+    provider: "deepseek", fallback: "openrouter", role: "secondary", stageTimeoutMs: 1000,
+    run: async (p: string) => {
+      calls++;
+      if (p === "deepseek") throw new Error("boom");
+      return { score: 1 };
+    },
+    isLifecycleCancelled: () => false,
+    onStageFallbackUsed: (info) => { seen.push({ role: info.role, from: info.from, to: info.to }); },
+  });
+  assert.deepEqual(value, { score: 1 }, "the stage still returns the fallback's value");
+  assert.equal(calls, 2, "primary then fallback");
+  assert.equal(seen.length, 1, "fallback-used fired exactly once");
+  assert.deepEqual(seen[0], { role: "secondary", from: "deepseek", to: "openrouter" });
+});
+
+test("runCascadeStage does NOT fire onStageFallbackUsed on first-try success", async () => {
+  const seen: unknown[] = [];
+  await runCascadeStage<{ score: number }>({
+    provider: "deepseek", fallback: "openrouter", role: "primary", stageTimeoutMs: 1000,
+    run: async () => ({ score: 2 }),
+    isLifecycleCancelled: () => false,
+    onStageFallbackUsed: (info) => { seen.push(info); },
+  });
+  assert.equal(seen.length, 0, "no fallback used → no event");
+});
