@@ -53,6 +53,7 @@ import { buildAndRecordRunManifest } from "./lib/run-manifest.js";
 // scores/verdicts; attached to the snapshot as metadata only.
 import { buildManifest, deriveResearchStatus } from "../shared/research-state.js";
 import { rc1EmbeddingContentCheckEnabled, rc1ChecklistContentFetchChars, rc7CorpusReuseAcrossRunsEnabled, shouldReuseCorpusForRerun, p1RecheckReusesCorpusEnabled, p1FrameworkScopedCorpusEnabled, frozenCorpusOrphanGuardEnabled, frozenCorpusContentHashReuse, r1ChecklistContentFallbackEnabled, frameworkLineageFreezeEnabled, freezeFrameworkKey, checklistSourceTypeClassifyEnabled } from "./lib/scoring-fix-flags.js";
+import { evaluateFrameworkActiveGuard, buildInactiveFrameworkMessage } from "./lib/framework-active-guard.js";
 // CHANGE 7: the scorer's source-type classifier, injected into the checklist builder.
 import { detectSourceTypes } from "./lib/discovery.js";
 import { resolveFrozenCorpus } from "./lib/retrieval-funnel.js";
@@ -154,6 +155,12 @@ export interface AnalysisJobData {
   // the pipeline as boostScoringTokens) AND a paired longer job watchdog budget
   // (effectiveJobTimeout below). Framework/company-agnostic; inert when absent.
   rerunBoost?: boolean;
+  // BRANCH D (framework selection guard): explicit experiment escape hatch. When
+  // true, this run bypasses FRAMEWORK_ACTIVE_GUARD and may score an inactive
+  // framework (e.g. dual-version small-batch experiments). Inert when absent, so
+  // normal runs are unaffected. The established run-tag mechanism
+  // (LLM_USAGE_TAG="experiment:…") is ALSO honoured by the guard.
+  allowInactiveFramework?: boolean;
 }
 
 export interface ReliabilityFinalizerData {
@@ -298,7 +305,7 @@ async function processAnalysisJob(job: Job<QueueJobData>): Promise<PipelineResul
   if (job.data.kind === "reliability_finalizer") {
     return finalizeReliabilityCycle(job.data);
   }
-  const { jobId, companyId, frameworkId, batchId, workspaceId, skipFetch, skipDiscovery, sourceBatchId, recheck, forceRefresh, rerunBoost } = job.data;
+  const { jobId, companyId, frameworkId, batchId, workspaceId, skipFetch, skipDiscovery, sourceBatchId, recheck, forceRefresh, rerunBoost, allowInactiveFramework } = job.data;
   // Job-lifecycle F1: on a failed-company re-run, pair the boosted scoring token
   // budget with a longer watchdog so the (legitimately slower) re-run is not
   // guillotined at the first-pass cap. All downstream watchdog deadlines use this.
@@ -445,6 +452,23 @@ async function processAnalysisJob(job: Job<QueueJobData>): Promise<PipelineResul
     const _f = await storage.failJob(jobId, "Framework not found", ownership);
     if (_f.transitioned) await storage.incrementBatchFailed(batchId);
     return { success: false, error: "Framework not found", documentsProcessed: 0, documentsFresh: 0, documentsCached: 0 };
+  }
+
+  // BRANCH D — framework selection guard. Refuse scoring an INACTIVE framework in
+  // a normal run unless the run is an experiment. Default OFF (FRAMEWORK_ACTIVE_GUARD),
+  // so merging this changes nothing until the owner opts in. Experiment runs
+  // (LLM_USAGE_TAG="experiment:…" or allowInactiveFramework=true) bypass it.
+  const guardDecision = evaluateFrameworkActiveGuard({
+    framework: framework as any,
+    frameworkId,
+    experiment: { allowInactiveFramework },
+  });
+  if (!guardDecision.allowed) {
+    const msg = guardDecision.message ?? buildInactiveFrameworkMessage(frameworkId);
+    console.error(`[Worker][framework-active-guard] REFUSED job=${jobId} ${diagTags(diagCtx)}: ${msg}`);
+    const _f = await storage.failJob(jobId, msg, ownership);
+    if (_f.transitioned) await storage.incrementBatchFailed(batchId);
+    return { success: false, error: msg, documentsProcessed: 0, documentsFresh: 0, documentsCached: 0 };
   }
 
   const measures = await storage.getFrameworkMeasures(frameworkId);

@@ -46,6 +46,7 @@ import { buildEvidenceFunnel } from "../lib/evidence-funnel.js";
 import { runCompletenessValidator } from "../lib/framework-completeness.js";
 import { frameworkReadiness, computeOnboardingReadiness } from "../lib/framework-readiness.js";
 import { frameworkOnboardingGateEnabled } from "../lib/scoring-fix-flags.js";
+import { evaluateFrameworkActiveGuard } from "../lib/framework-active-guard.js";
 import { computeVarianceReport } from "../lib/variance-harness.js";
 import { FRAMEWORK_READINESS_GATE, STALLED_BATCH_REQUEUE, VARIANCE_HARNESS, FROZEN_CORPUS_DEV } from "../lib/robustness-flags.js";
 export const apiRouter = Router();
@@ -1337,6 +1338,7 @@ apiRouter.post("/analyze", async (req: Request, res: Response) => {
   try {
     const { workspaceId } = getSessionContext(req);
     const { frameworkId, listId, companyIds, offPeakOnly, scoreOnly } = req.body;
+    const allowInactiveFramework = req.body.allowInactiveFramework === true;
     const testCycleId = typeof req.body.testCycleId === "string" ? req.body.testCycleId.trim() : "";
     const batteryLabel = typeof req.body.batteryLabel === "string" ? req.body.batteryLabel.trim() : "";
     const commitSha = typeof req.body.commitSha === "string" ? req.body.commitSha.trim() : "";
@@ -1363,6 +1365,23 @@ apiRouter.post("/analyze", async (req: Request, res: Response) => {
 
     const framework = await storage.getFrameworkById(frameworkId, workspaceId);
     if (!framework) return res.status(404).json({ error: "Framework not found" });
+
+    // BRANCH D (batch-creation gate). Refuse an inactive-framework run UPFRONT with
+    // one clear message, so a large batch cannot create N jobs that each fail the
+    // job-level guard and trip the batch stop rule (Andy's review on #95). The
+    // per-job guard in worker.ts stays as a backstop. Default OFF
+    // (FRAMEWORK_ACTIVE_GUARD); experiment runs (LLM_USAGE_TAG="experiment:..." or
+    // allowInactiveFramework=true) bypass it exactly as the job-level check does.
+    const batchGuard = evaluateFrameworkActiveGuard({
+      framework: framework as any,
+      frameworkId,
+      experiment: { allowInactiveFramework },
+    });
+    if (!batchGuard.allowed) {
+      const msg = batchGuard.message ?? "Refusing to score an inactive framework.";
+      console.error(`[API][framework-active-guard] REFUSED batch create (framework=${frameworkId}, workspace=${workspaceId}): ${msg}`);
+      return res.status(409).json({ error: msg, inactiveFramework: true, frameworkId });
+    }
 
     let companies: any[];
     if (companyIds && companyIds.length > 0) {
