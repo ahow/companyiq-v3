@@ -531,6 +531,10 @@ export function deriveTopicTerms(
   // any non-array (e.g. the keyed-object lexicon shape) so it can never throw.
   if (Array.isArray(dataPatterns)) {
     parts.push(...dataPatterns.filter((p): p is string => typeof p === "string").map(p => p.replace(/[^a-z0-9\s]/gi, " ")));
+  } else if (dataPatterns != null) {
+    // Present but not an array (e.g. keyed-object lexicon shape): ignored, but
+    // log it so malformed framework data shows up rather than silently vanishing.
+    console.warn(`[passage-retrieval] deriveTopicTerms: ignoring non-array dataPatterns (type=${typeof dataPatterns}) — check framework.dataPatterns shape`);
   }
   const text = parts.join(" ").toLowerCase();
   if (!text.trim()) return DEFAULT_TOPIC_TERMS;

@@ -1598,7 +1598,10 @@ async function discoverRegistryLane(
     // the exact line that historically threw "registry.trim is not a function"
     // when an object-shaped registry entry reached it — belt-and-suspenders so
     // it can never throw even if a future caller bypasses the coercer.
-    if (typeof registry !== "string") continue;
+    if (typeof registry !== "string") {
+      console.warn(`[Discovery] registry lane: dropping malformed non-string registry entry (type=${typeof registry}) — check framework.registries shape`);
+      continue;
+    }
     const domain = registry
       .trim()
       .replace(/^https?:\/\//i, "")
@@ -5640,7 +5643,10 @@ async function searchCompanyDocumentsInner(opts: {
     // but this is the exact line that historically threw
     // "c.url.toLowerCase is not a function" — guard it directly so a malformed
     // candidate can never abort the whole company analysis here.
-    if (typeof c?.url !== "string") return false;
+    if (typeof c?.url !== "string") {
+      console.warn(`[Discovery] EDGAR filter: dropping candidate with non-string url (type=${typeof c?.url}) — check discovery candidate shape`);
+      return false;
+    }
     const u = c.url.toLowerCase();
     if (!/sec\.gov/.test(u)) return true; // Only filter SEC URLs
     // Reject EDGAR index pages
