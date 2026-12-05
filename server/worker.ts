@@ -38,6 +38,7 @@ import { buildGateReport, deploymentFingerprintFromEnvironment, fingerprintsEqua
 import { loadAdaptiveConfig, decideConcurrency, getSignalSnapshot } from "./lib/adaptive-concurrency.js";
 import { runWithLlmContext } from "./lib/llm-usage.js";
 import { isolationEnabled, runPipelineIsolated } from "./lib/job-isolation.js";
+import { drainWorkerWithTimeout, resolveDrainTimeoutMs } from "./lib/worker-drain.js";
 import { isRetriableError, fenceCancelledResult } from "./lib/retry-policy.js";
 import { enforceBatchStopRule, readStopRuleThreshold, runStopRuleCancelSequence, COUNT_BATCH_FAILURES_SQL, isStopRuleFailure } from "./lib/batch-stop-rule.js";
 import { resolveBatchResiliencePolicy, decideBatchContinuation, resolveResilienceConfig } from "./lib/batch-resilience-policy.js";
@@ -53,6 +54,7 @@ import { buildAndRecordRunManifest } from "./lib/run-manifest.js";
 // scores/verdicts; attached to the snapshot as metadata only.
 import { buildManifest, deriveResearchStatus } from "../shared/research-state.js";
 import { rc1EmbeddingContentCheckEnabled, rc1ChecklistContentFetchChars, rc7CorpusReuseAcrossRunsEnabled, shouldReuseCorpusForRerun, p1RecheckReusesCorpusEnabled, p1FrameworkScopedCorpusEnabled, frozenCorpusOrphanGuardEnabled, frozenCorpusContentHashReuse, r1ChecklistContentFallbackEnabled, frameworkLineageFreezeEnabled, freezeFrameworkKey, checklistSourceTypeClassifyEnabled } from "./lib/scoring-fix-flags.js";
+import { evaluateFrameworkActiveGuard, buildInactiveFrameworkMessage } from "./lib/framework-active-guard.js";
 // CHANGE 7: the scorer's source-type classifier, injected into the checklist builder.
 import { detectSourceTypes } from "./lib/discovery.js";
 import { resolveFrozenCorpus } from "./lib/retrieval-funnel.js";
@@ -154,6 +156,12 @@ export interface AnalysisJobData {
   // the pipeline as boostScoringTokens) AND a paired longer job watchdog budget
   // (effectiveJobTimeout below). Framework/company-agnostic; inert when absent.
   rerunBoost?: boolean;
+  // BRANCH D (framework selection guard): explicit experiment escape hatch. When
+  // true, this run bypasses FRAMEWORK_ACTIVE_GUARD and may score an inactive
+  // framework (e.g. dual-version small-batch experiments). Inert when absent, so
+  // normal runs are unaffected. The established run-tag mechanism
+  // (LLM_USAGE_TAG="experiment:…") is ALSO honoured by the guard.
+  allowInactiveFramework?: boolean;
 }
 
 export interface ReliabilityFinalizerData {
@@ -298,7 +306,7 @@ async function processAnalysisJob(job: Job<QueueJobData>): Promise<PipelineResul
   if (job.data.kind === "reliability_finalizer") {
     return finalizeReliabilityCycle(job.data);
   }
-  const { jobId, companyId, frameworkId, batchId, workspaceId, skipFetch, skipDiscovery, sourceBatchId, recheck, forceRefresh, rerunBoost } = job.data;
+  const { jobId, companyId, frameworkId, batchId, workspaceId, skipFetch, skipDiscovery, sourceBatchId, recheck, forceRefresh, rerunBoost, allowInactiveFramework } = job.data;
   // Job-lifecycle F1: on a failed-company re-run, pair the boosted scoring token
   // budget with a longer watchdog so the (legitimately slower) re-run is not
   // guillotined at the first-pass cap. All downstream watchdog deadlines use this.
@@ -445,6 +453,23 @@ async function processAnalysisJob(job: Job<QueueJobData>): Promise<PipelineResul
     const _f = await storage.failJob(jobId, "Framework not found", ownership);
     if (_f.transitioned) await storage.incrementBatchFailed(batchId);
     return { success: false, error: "Framework not found", documentsProcessed: 0, documentsFresh: 0, documentsCached: 0 };
+  }
+
+  // BRANCH D — framework selection guard. Refuse scoring an INACTIVE framework in
+  // a normal run unless the run is an experiment. Default OFF (FRAMEWORK_ACTIVE_GUARD),
+  // so merging this changes nothing until the owner opts in. Experiment runs
+  // (LLM_USAGE_TAG="experiment:…" or allowInactiveFramework=true) bypass it.
+  const guardDecision = evaluateFrameworkActiveGuard({
+    framework: framework as any,
+    frameworkId,
+    experiment: { allowInactiveFramework },
+  });
+  if (!guardDecision.allowed) {
+    const msg = guardDecision.message ?? buildInactiveFrameworkMessage(frameworkId);
+    console.error(`[Worker][framework-active-guard] REFUSED job=${jobId} ${diagTags(diagCtx)}: ${msg}`);
+    const _f = await storage.failJob(jobId, msg, ownership);
+    if (_f.transitioned) await storage.incrementBatchFailed(batchId);
+    return { success: false, error: msg, documentsProcessed: 0, documentsFresh: 0, documentsCached: 0 };
   }
 
   const measures = await storage.getFrameworkMeasures(frameworkId);
@@ -2028,10 +2053,20 @@ let workerStarting = false;
 // legitimately long jobs" (healthy) from "idle while work is waiting" (wedged).
 let activeJobCount = 0;
 
-// Fully tear down the current worker and its timers. Idempotent and time-boxed:
-// uses force-close (worker.close(true)) wrapped in Promise.race so a graceful
-// close that hangs on stuck in-flight jobs can never block startup/teardown.
-async function teardownWorker(): Promise<void> {
+// Fully tear down the current worker and its timers. Idempotent and time-boxed.
+//
+// Two modes, selected by `graceful`:
+//   - graceful=false (default, the RESTART path used by startWorker()): force-close
+//     (worker.close(true)) wrapped in Promise.race so a close that hangs on a stuck
+//     in-flight job can never block a restart. A health-check-triggered restart must
+//     be fast, so it does NOT wait for in-flight jobs.
+//   - graceful=true (the SHUTDOWN path used by stopWorker() on SIGTERM/deploy): drain
+//     first — worker.close(false) waits for in-flight jobs to FINISH, time-boxed by
+//     WORKER_DRAIN_TIMEOUT_MS (default 90s). Only if the time-box elapses do we stop
+//     waiting; the reconciler reaps any still-orphaned 'claimed' jobs as a safety net.
+//     This replaces the old unconditional force-close that orphaned in-flight jobs on
+//     every deploy (2,673 "Server restarted — job was orphaned" failures / 30d).
+async function teardownWorker(graceful = false): Promise<void> {
   if (healthCheckInterval) { clearInterval(healthCheckInterval); healthCheckInterval = null; }
   if (adaptiveInterval) { clearInterval(adaptiveInterval); adaptiveInterval = null; }
   const w = worker;
@@ -2039,10 +2074,23 @@ async function teardownWorker(): Promise<void> {
   activeJobCount = 0;
   if (w) {
     try {
-      await Promise.race([
-        w.close(true), // force=true: do NOT wait for in-flight jobs to finish
-        new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
-      ]);
+      if (graceful) {
+        // Graceful drain: wait for in-flight jobs to finish, time-boxed so a stuck
+        // job can never block shutdown forever. See worker-drain.ts for the BullMQ
+        // single-close-promise semantics that make the time-box the hard guarantee.
+        const drainMs = resolveDrainTimeoutMs();
+        const outcome = await drainWorkerWithTimeout(w, drainMs);
+        if (outcome === "timeout") {
+          console.warn("[Worker] Graceful drain exceeded " + drainMs + "ms — proceeding; any still-orphaned 'claimed' jobs will be reaped by the reconciler");
+        } else {
+          console.log("[Worker] Graceful drain complete — in-flight jobs finished before shutdown");
+        }
+      } else {
+        await Promise.race([
+          w.close(true), // force=true: do NOT wait for in-flight jobs to finish (restart path)
+          new Promise<void>((resolve) => setTimeout(resolve, 10_000)),
+        ]);
+      }
     } catch { /* ignore close errors */ }
     // Detach the diagnostic listeners we attached to this worker.
     try { detachBullLockDiag(w); } catch { /* diagnostics only */ }
@@ -2350,9 +2398,11 @@ export async function stopWorker(): Promise<void> {
   // keep the event loop alive and can run a pass against closed resources).
   stopReconciler();
   if (worker) {
-    // teardownWorker() clears both module-scoped intervals AND force-closes the
-    // worker (time-boxed), so a stuck in-flight job can never block shutdown.
-    await teardownWorker();
+    // teardownWorker(true) clears both module-scoped intervals AND gracefully
+    // DRAINS the worker — in-flight jobs finish before shutdown, time-boxed by
+    // WORKER_DRAIN_TIMEOUT_MS so a stuck job can never block shutdown forever.
+    // This is the SIGTERM/deploy path (index.ts / worker-main.ts gracefulShutdown).
+    await teardownWorker(true);
     console.log("[Worker] Stopped");
   }
   try {

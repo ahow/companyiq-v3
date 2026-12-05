@@ -3,6 +3,7 @@ import { coerceDataPatterns } from "./framework-data-patterns.js";
 import { completeWithFallback, completeScoring, getProvider, getIndependentTieBreakerProvider, isUnscoredSentinel, experimentNoFallbackEnabled } from "./ai-providers.js";
 import { ProviderScoringError } from "./credit-breaker.js";
 import { classifyProviderError, type ProviderFailureClass } from "./provider-resilience.js";
+import { recordCascadeFailure, recordCascadeFallbackUsed } from "./cascade-failure-recorder.js";
 import { assertDispatchAllowed, isLifecycleCancelledError } from "./lifecycle-fence.js";
 import { buildEvidencePacksForCategory, buildNonBm25EvidencePacks, buildEvidencePackForMeasure, computePreferredAnnualUrl, chunkDocuments, tokenize, buildBM25Index, bm25Score, deriveTopicTerms, computeCorpusTopicStats, applyChunkSanityGate, setShortTokenAllowlist, type EvidencePack, type Chunk, type ChunkSanityResult } from "./passage-retrieval.js";
 import type { IssuerProfile } from "./issuer-profile.js";
@@ -126,6 +127,7 @@ import {
   type PromptSegment,
 } from "./model-cost.js";
 import type { IrTenantBinding } from "./provenance.js";
+import { buildSelfFiledUrls } from "./provenance.js";
 import { gateEvidence, gateEvidenceWithRepair, parsePackSegments, deriveCitedPassageIds, type EvidenceGateResult, type DocumentSegment } from "./evidence-gate.js";
 import { detectRationaleScoreInconsistency } from "./rationale-consistency.js";
 import { extractGuidanceObject, stripStructuredGuidanceBlock } from "./framework-guidance-audit.js";
@@ -3099,6 +3101,42 @@ export async function analyzeCompanyMeasures(opts: {
   // never any per-company seed data.
   const companyIrTenantCache = new Map<string, IrTenantBinding>();
 
+  // A3 / general issuer-resolution fix (2026-12): ONE company-scoped set of the
+  // assessed issuer's OWN exchange/regulatory filings, derived ONCE per company
+  // from its retrieved corpus by host corroboration (see buildSelfFiledUrls).
+  // Threaded into every measure's eligibility target so an issuer's own filing
+  // on a recognised exchange repository (e.g. an opaque-titled ASX announcement
+  // PDF) resolves as the issuer even when its title/URL/content carry no issuer
+  // token. Company DATA, scoped to this one issuer; fail-open (empty ⇒ no-op).
+  let companySelfFiledUrls: string[] = [];
+  try {
+    companySelfFiledUrls = buildSelfFiledUrls({
+      documents: (documentUrls || []).map((url, i) => ({
+        url,
+        title: documentTitles?.[i] ?? null,
+      })),
+      identity: {
+        companyDomain: company?.domain ?? null,
+        relatedDomains: gateRelatedDomains(company),
+        companyName: company?.name || companyName,
+        companyTicker: company?.ticker ?? null,
+        companyAliases: (company as any)?.aliases ?? null,
+        companyIsin: company?.isin ?? null,
+        companySecCik: (company as any)?.secCik ?? null,
+        knownIrTenants: companyIrTenantCache,
+      },
+    });
+    if (companySelfFiledUrls.length > 0) {
+      console.log(
+        `[${companyName}] SELF-FILED: ${companySelfFiledUrls.length} own exchange/regulatory filing URL(s) corroborated from corpus`,
+      );
+    }
+  } catch (err) {
+    console.warn(
+      `[${companyName}] self-filed URL discovery skipped (${(err as Error)?.message ?? "error"}) — not blocking`,
+    );
+  }
+
   // Group measures by category
   const categoryMap = new Map<string, FrameworkMeasure[]>();
   for (const measure of measures) {
@@ -4439,6 +4477,9 @@ export async function analyzeCompanyMeasures(opts: {
             domain: company?.domain ?? null,
             relatedDomains: gateRelatedDomains(company),
             isin: company?.isin ?? null,
+            // General issuer-resolution fix (2026-12): the issuer's own
+            // exchange/regulatory filings, corroborated once from the corpus.
+            selfFiledUrls: companySelfFiledUrls,
           },
           sources,
           // R5c: per-company tenant cache shared across all measures (see above).
@@ -5726,8 +5767,29 @@ export async function runCascadeStage<T>(args: {
   // A1 (fail-loud override, tests / explicit callers). When true, the stage never
   // falls back even if `fallback` is non-null.
   noFallback?: boolean;
+  // BRANCH A (cascade failure recording): fires ONCE when the stage fails LOUD —
+  // i.e. the error is about to propagate out of this stage and is NOT a lifecycle
+  // cancellation. Two loud-failure points: (a) no fallback (or fallback
+  // suppressed), and (b) the fallback attempt itself failed. The caller uses this
+  // to persist a first-class per-cell failure record + raise an alert. It must
+  // never alter the throw/fail-loud behaviour, so it is invoked best-effort and
+  // its own errors are swallowed; `provider` is the provider that actually failed.
+  onStageFailure?: (info: { role: string; provider: string; error: any }) => void;
+  // BRANCH A (review #93): fires ONCE when the stage SUCCEEDS on its same-model
+  // fallback route (the primary was down/timed out but the fallback answered).
+  // This is NOT a failure — the stage returns a value normally — but it lets the
+  // caller persist a first-class "fallback used" event so production quietly
+  // running on the fallback route is visible after the fact. Best-effort: invoked
+  // only after the fallback value is in hand, and its own errors are swallowed so
+  // it can never affect the returned score.
+  onStageFallbackUsed?: (info: { role: string; from: string; to: string; reason: string }) => void;
 }): Promise<T> {
-  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback, onProvider, noFallback } = args;
+  const { provider, fallback, role, stageTimeoutMs, run, isLifecycleCancelled, onFallback, onProvider, noFallback, onStageFailure, onStageFallbackUsed } = args;
+  const notifyStageFailure = (failedProvider: string, error: any): void => {
+    // Best-effort: recording/alerting must never break scoring's fail-loud path.
+    try { onStageFailure?.({ role, provider: failedProvider, error }); }
+    catch { /* swallow — alerting can never break scoring */ }
+  };
   try {
     const value = await withStageTimeout(run(provider), provider, stageTimeoutMs);
     onProvider?.(provider);
@@ -5742,16 +5804,29 @@ export async function runCascadeStage<T>(args: {
     // here and fell back anyway. Now the stage fails loud, so the company is
     // aborted/excluded rather than graded by a substitute provider.
     const suppressFallback = noFallback || experimentNoFallbackEnabled() || scoringProviderPinnedEnabled();
-    if (!fallback || suppressFallback) throw err; // fallback disabled → fail-loud
+    if (!fallback || suppressFallback) {
+      notifyStageFailure(provider, err); // loud failure (a): no fallback available
+      throw err; // fallback disabled → fail-loud
+    }
     const why = err instanceof CascadeStageTimeoutError
       ? `timeout>${stageTimeoutMs}ms`
       : (err?.message || "error");
     onFallback?.({ role, from: provider, to: fallback, reason: String(why).slice(0, 160) });
     // Fallback attempt is itself timeout-bounded; if it also fails, that error
     // propagates (no invented results).
-    const value = await withStageTimeout(run(fallback), fallback, stageTimeoutMs);
-    onProvider?.(fallback);
-    return value;
+    try {
+      const value = await withStageTimeout(run(fallback), fallback, stageTimeoutMs);
+      onProvider?.(fallback);
+      // Fallback succeeded: record a first-class "fallback used" event (NOT a
+      // failure — the cell is scored). Best-effort; never affects the return value.
+      try { onStageFallbackUsed?.({ role, from: provider, to: fallback, reason: String(why).slice(0, 160) }); }
+      catch { /* swallow — telemetry can never break scoring */ }
+      return value;
+    } catch (fallbackErr: any) {
+      if (isLifecycleCancelled(fallbackErr)) throw fallbackErr; // cancellation, not a provider failure
+      notifyStageFailure(fallback, fallbackErr); // loud failure (b): fallback also failed
+      throw fallbackErr;
+    }
   }
 }
 
@@ -5950,16 +6025,52 @@ async function scoreWithCascade(opts: {
   let actualPrimary = primary;
   let actualSecondary = secondary;
   let actualArbiter = arbiter;
+  // BRANCH A (cascade failure recording + alerts): when a cascade stage fails
+  // LOUD for this cell (no fallback, or the fallback also failed — see
+  // runCascadeStage), persist a first-class per-cell record into
+  // provider_failure_events AND raise an alert. This is fire-and-forget and
+  // best-effort: it must NEVER change the verdict or the fail-loud propagation
+  // (the stage's error still throws and the cell is marked failed — there is no
+  // silent single-grader fallback). recordCascadeFailure never throws.
+  const runTag = (process.env.LLM_USAGE_TAG || "").trim() || null;
+  const onStageFailure = (info: { role: string; provider: string; error: any }): void => {
+    void recordCascadeFailure({
+      provider: info.provider,
+      error: info.error,
+      stage: info.role,
+      companyId: companyId ?? null,
+      frameworkId: framework?.id ?? null,
+      measureId: measure.measureId ?? null,
+      runTag,
+    });
+  };
+  // BRANCH A (review #93): a stage that succeeds on its same-model fallback route
+  // records a first-class "fallback used" event (separate event type, NOT a
+  // failure) so production quietly running on the fallback route is visible after
+  // the fact. Fire-and-forget; never changes the verdict. recordCascadeFallbackUsed
+  // never throws and raises no alert.
+  const onStageFallbackUsed = (info: { role: string; from: string; to: string; reason: string }): void => {
+    void recordCascadeFallbackUsed({
+      stage: info.role,
+      from: info.from,
+      to: info.to,
+      reason: info.reason,
+      companyId: companyId ?? null,
+      frameworkId: framework?.id ?? null,
+      measureId: measure.measureId ?? null,
+      runTag,
+    });
+  };
   const [stage1, stage2] = await Promise.all([
     runCascadeStage({
       provider: primary, fallback: primaryFallback, role: "primary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-      onProvider: (p) => { actualPrimary = p; },
+      onProvider: (p) => { actualPrimary = p; }, onStageFailure, onStageFallbackUsed,
     }),
     runCascadeStage({
       provider: secondary, fallback: secondaryFallback, role: "secondary",
       stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-      onProvider: (p) => { actualSecondary = p; },
+      onProvider: (p) => { actualSecondary = p; }, onStageFailure, onStageFallbackUsed,
     }),
   ]);
 
@@ -6020,7 +6131,7 @@ async function scoreWithCascade(opts: {
   const stage3 = await runCascadeStage({
     provider: arbiter, fallback: arbiterFallback, role: "arbiter",
     stageTimeoutMs, run: scoreOne, isLifecycleCancelled: isLifecycleCancelledError, onFallback: logFallback,
-    onProvider: (p) => { actualArbiter = p; },
+    onProvider: (p) => { actualArbiter = p; }, onStageFailure, onStageFallbackUsed,
   });
   const s3 = stage3.score;
 
