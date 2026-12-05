@@ -103,6 +103,19 @@ export interface ProvenanceInput {
   // domain was promoted to the subsidiary's own evidence. Generic: no company,
   // framework or measure name is encoded here, only the DATA the matcher reads.
   relatedEntities?: RelatedEntity[] | null;
+  // Framework alternative / subsidiary own-domains (DATA, e.g.
+  // frameworks.subsidiary_domains / an alternative-domain field). A document on
+  // such a domain counts as issuer by whole-domain, like the primary company
+  // domain — EXCEPT a domain that is also a shared IR host (see sharedIrHosts),
+  // which is governed by the shared-host rule and never promoted by whole-domain.
+  // No domain literal is encoded here; entries come from the framework/company rows.
+  alternativeDomains?: string[] | null;
+  // Shared IR-hosting domains (DATA, e.g. q4cdn.com and similar CDNs hosting many
+  // issuers). A document on one of these is NOT the company's own disclosure merely
+  // because the whole domain is an IR host — whole-domain promotion is suppressed
+  // for these hosts; acceptance needs an identity/verified-link signal. See
+  // ir-hosting-policy.ts for the full (a)/(b) accept rule used by the pipeline.
+  sharedIrHosts?: string[] | null;
 }
 
 // A related listed company / parent / peer of the target, as supplied from
@@ -685,7 +698,19 @@ export function classifyProvenance(input: ProvenanceInput): ProvenanceResult {
   const relatedDomains = (input.relatedDomains || [])
     .map(d => (d || "").replace(/^www\./i, "").toLowerCase())
     .filter(Boolean);
-  const allIssuerDomains = [primaryDomain, ...relatedDomains].filter(Boolean);
+  // Framework alternative / subsidiary own-domains count like related domains,
+  // EXCEPT any that are also shared IR hosts — those are never promoted by
+  // whole-domain (the shared-host rule governs them). DATA-driven.
+  const sharedIrRegSet = new Set(
+    (input.sharedIrHosts || [])
+      .map(d => registrableDomainOf((d || "").replace(/^https?:\/\//i, "").split("/")[0]))
+      .filter(Boolean),
+  );
+  const alternativeDomains = (input.alternativeDomains || [])
+    .map(d => (d || "").replace(/^www\./i, "").toLowerCase())
+    .filter(Boolean)
+    .filter(d => !sharedIrRegSet.has(registrableDomainOf(d)));
+  const allIssuerDomains = [primaryDomain, ...relatedDomains, ...alternativeDomains].filter(Boolean);
   if (host) {
     for (const d of allIssuerDomains) {
       if (host === d || host.endsWith("." + d)) {

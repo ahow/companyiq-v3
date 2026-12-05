@@ -887,6 +887,7 @@ export async function initializeDatabase(): Promise<void> {
       { domain: "q4cdn.com", reason: "Shared investor-relations CDN (hosts many issuers)" },
       { domain: "q4web.com", reason: "Shared investor-relations platform" },
       { domain: "q4inc.com", reason: "Shared investor-relations platform" },
+      { domain: "gcs-web.com", reason: "Shared investor-relations platform (hosts many issuers)" },
       { domain: "s3.amazonaws.com", reason: "Shared object storage (multi-tenant)" },
       { domain: "cloudfront.net", reason: "Shared CDN (multi-tenant)" },
       { domain: "sharepoint.com", reason: "Shared document hosting (multi-tenant)" },
