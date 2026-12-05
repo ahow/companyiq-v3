@@ -9,6 +9,10 @@
 
 import { createHash } from "node:crypto";
 import { distinctiveWordSet } from "./name-normalizer.js";
+import {
+  DEFAULT_PHYSICAL_HAZARD_TERMS,
+  DEFAULT_PHYSICAL_HAZARD_TRACK_TOKENS,
+} from "./scoring-hazard-compat-defaults.js";
 
 function envOnDefaultTrue(name: string): boolean {
   return (process.env[name] || "true").toLowerCase() !== "false";
@@ -982,42 +986,39 @@ export function scoringPhysicalHazardTermRequiredEnabled(framework?: unknown): b
   );
 }
 
-const DEFAULT_PHYSICAL_HAZARD_TERMS = [
-  "flood",
-  "heat",
-  "heatwave",
-  "storm",
-  "cyclone",
-  "hurricane",
-  "typhoon",
-  "drought",
-  "wildfire",
-  "sea-level",
-  "sea level",
-  "water stress",
-  "water scarcity",
-  "acute",
-  "chronic",
-  "extreme weather",
-  "physical risk",
-  "physical climate risk",
-  "landslide",
-  "subsidence",
-  "precipitation",
-];
+// NOTE (q4): the hardcoded physical-hazard vocabulary used to live here as two
+// inline arrays. It has been moved to the isolated compatibility shim
+// ./scoring-hazard-compat-defaults.ts (imported above). The resolvers below now
+// prefer, in order: (1) the env override, (2) a framework's OWN declared topic
+// vocabulary when the framework explicitly opts in, and only then (3) the shim
+// defaults. No topic words are hardcoded in this engine file any more; the CI
+// guard scoring-fix-flags-no-hardcoded-topic-tokens.test.ts enforces that.
 
-const DEFAULT_PHYSICAL_HAZARD_TRACK_TOKENS = [
-  "physical_climate",
-  "physical climate",
-  "physical risk",
-  "physical resilience",
-  "business continuity",
-];
+/** Opt-in capability key: when a framework sets this true in its stored
+ *  `scoringFlags`, the physical-hazard resolvers source their vocabulary from
+ *  that framework's OWN topic config (topicTerm / topicSynonyms / …) instead of
+ *  the shim defaults. UNSET on every current framework, so behaviour is a
+ *  byte-for-byte no-op for existing scoring (q4 requirement). */
+export const HAZARD_VOCAB_FROM_TOPIC_CONFIG_CAPABILITY = "hazardVocabFromTopicConfig";
 
-/** Generic physical-hazard vocabulary. Default list above (none of which is a
- *  substring of "climate-related"), overridable wholesale via the comma-separated
- *  SCORING_PHYSICAL_HAZARD_TERMS env var. Not a company/framework/measure name. */
-export function physicalHazardTerms(): string[] {
+/** The framework's declared hazard vocabulary, derived from its own topic config
+ *  (via frameworkTopicTerms), but ONLY when the framework explicitly opts in via
+ *  scoringFlags.hazardVocabFromTopicConfig === true. Returns [] otherwise, so the
+ *  caller falls back to defaults. Never throws. */
+export function frameworkDeclaredHazardVocab(framework?: unknown): string[] {
+  if (!frameworkScoringCapabilityEnabled(framework, HAZARD_VOCAB_FROM_TOPIC_CONFIG_CAPABILITY)) {
+    return [];
+  }
+  return frameworkTopicTerms(framework);
+}
+
+/** Physical-hazard vocabulary resolver. Precedence:
+ *    (1) env override SCORING_PHYSICAL_HAZARD_TERMS (comma-separated), else
+ *    (2) the framework's OWN declared vocabulary when it opts in, else
+ *    (3) the shim compatibility defaults.
+ *  `framework` is optional; when omitted (legacy callers/tests) resolution is
+ *  env-or-defaults exactly as before. Not a company/framework/measure name. */
+export function physicalHazardTerms(framework?: unknown): string[] {
   const raw = process.env["SCORING_PHYSICAL_HAZARD_TERMS"];
   if (raw != null && raw.trim() !== "") {
     const list = raw
@@ -1026,12 +1027,15 @@ export function physicalHazardTerms(): string[] {
       .filter((s) => s.length > 0);
     if (list.length > 0) return list;
   }
+  const declared = frameworkDeclaredHazardVocab(framework);
+  if (declared.length > 0) return declared;
   return DEFAULT_PHYSICAL_HAZARD_TERMS.slice();
 }
 
-/** Generic tokens that identify a physical-climate / physical-resilience track,
- *  overridable via comma-separated SCORING_PHYSICAL_HAZARD_TRACKS. */
-export function physicalHazardTrackTokens(): string[] {
+/** Tokens that identify a physical-climate / physical-resilience track. Same
+ *  precedence as physicalHazardTerms: env override SCORING_PHYSICAL_HAZARD_TRACKS,
+ *  then the framework's own declared vocabulary (opt-in), then shim defaults. */
+export function physicalHazardTrackTokens(framework?: unknown): string[] {
   const raw = process.env["SCORING_PHYSICAL_HAZARD_TRACKS"];
   if (raw != null && raw.trim() !== "") {
     const list = raw
@@ -1040,6 +1044,8 @@ export function physicalHazardTrackTokens(): string[] {
       .filter((s) => s.length > 0);
     if (list.length > 0) return list;
   }
+  const declared = frameworkDeclaredHazardVocab(framework);
+  if (declared.length > 0) return declared;
   return DEFAULT_PHYSICAL_HAZARD_TRACK_TOKENS.slice();
 }
 
