@@ -127,6 +127,7 @@ import {
   type PromptSegment,
 } from "./model-cost.js";
 import type { IrTenantBinding } from "./provenance.js";
+import { buildSelfFiledUrls } from "./provenance.js";
 import { gateEvidence, gateEvidenceWithRepair, parsePackSegments, deriveCitedPassageIds, type EvidenceGateResult, type DocumentSegment } from "./evidence-gate.js";
 import { detectRationaleScoreInconsistency } from "./rationale-consistency.js";
 import { extractGuidanceObject, stripStructuredGuidanceBlock } from "./framework-guidance-audit.js";
@@ -3100,6 +3101,42 @@ export async function analyzeCompanyMeasures(opts: {
   // never any per-company seed data.
   const companyIrTenantCache = new Map<string, IrTenantBinding>();
 
+  // A3 / general issuer-resolution fix (2026-12): ONE company-scoped set of the
+  // assessed issuer's OWN exchange/regulatory filings, derived ONCE per company
+  // from its retrieved corpus by host corroboration (see buildSelfFiledUrls).
+  // Threaded into every measure's eligibility target so an issuer's own filing
+  // on a recognised exchange repository (e.g. an opaque-titled ASX announcement
+  // PDF) resolves as the issuer even when its title/URL/content carry no issuer
+  // token. Company DATA, scoped to this one issuer; fail-open (empty ⇒ no-op).
+  let companySelfFiledUrls: string[] = [];
+  try {
+    companySelfFiledUrls = buildSelfFiledUrls({
+      documents: (documentUrls || []).map((url, i) => ({
+        url,
+        title: documentTitles?.[i] ?? null,
+      })),
+      identity: {
+        companyDomain: company?.domain ?? null,
+        relatedDomains: gateRelatedDomains(company),
+        companyName: company?.name || companyName,
+        companyTicker: company?.ticker ?? null,
+        companyAliases: (company as any)?.aliases ?? null,
+        companyIsin: company?.isin ?? null,
+        companySecCik: (company as any)?.secCik ?? null,
+        knownIrTenants: companyIrTenantCache,
+      },
+    });
+    if (companySelfFiledUrls.length > 0) {
+      console.log(
+        `[${companyName}] SELF-FILED: ${companySelfFiledUrls.length} own exchange/regulatory filing URL(s) corroborated from corpus`,
+      );
+    }
+  } catch (err) {
+    console.warn(
+      `[${companyName}] self-filed URL discovery skipped (${(err as Error)?.message ?? "error"}) — not blocking`,
+    );
+  }
+
   // Group measures by category
   const categoryMap = new Map<string, FrameworkMeasure[]>();
   for (const measure of measures) {
@@ -4440,6 +4477,9 @@ export async function analyzeCompanyMeasures(opts: {
             domain: company?.domain ?? null,
             relatedDomains: gateRelatedDomains(company),
             isin: company?.isin ?? null,
+            // General issuer-resolution fix (2026-12): the issuer's own
+            // exchange/regulatory filings, corroborated once from the corpus.
+            selfFiledUrls: companySelfFiledUrls,
           },
           sources,
           // R5c: per-company tenant cache shared across all measures (see above).

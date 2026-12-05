@@ -152,6 +152,17 @@ export interface EligibilityTarget {
   isin?: string | null;
   secCik?: string | null;
   isUnlisted?: boolean;
+  /**
+   * Issuer self-filed document URLs (2026-12, general issuer-resolution fix).
+   * The assessed issuer's OWN primary filings on recognised exchange/regulatory
+   * repositories, established by company-scoped discovery (see the analyzer's
+   * buildSelfFiledUrls). Threaded straight to the provenance classifier so a
+   * company's own exchange filing resolves as the issuer even when the filing's
+   * opaque-hash URL / generic title / bounded passage carry no issuer token.
+   * Company data, scoped to this one issuer — can never promote another
+   * company's doc on a shared host. Fail-open: omitted ⇒ pre-fix behaviour.
+   */
+  selfFiledUrls?: string[] | null;
 }
 
 export interface EligibilitySource {
@@ -321,6 +332,7 @@ export function composeEligibilityDecision(
         companyIsin: target.isin ?? null,
         companySecCik: target.secCik ?? null,
         knownIrTenants: input.knownIrTenants,
+        selfFiledUrls: target.selfFiledUrls ?? null,
       });
       provIssuer = prov.provenance === "issuer";
       regulator = !!prov.regulatorHost;

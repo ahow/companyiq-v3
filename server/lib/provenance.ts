@@ -103,6 +103,21 @@ export interface ProvenanceInput {
   // domain was promoted to the subsidiary's own evidence. Generic: no company,
   // framework or measure name is encoded here, only the DATA the matcher reads.
   relatedEntities?: RelatedEntity[] | null;
+  // Issuer self-filed documents (2026-12, general issuer-resolution fix). URLs
+  // the CALLER has established are THIS issuer's OWN primary filings — e.g.
+  // documents the discovery layer retrieved for this company from a recognised
+  // exchange / regulatory filing repository, corroborated as the issuer's own
+  // (see the analyzer's buildSelfFiledUrls). Company DATA, not policy: it is
+  // scoped to the single assessed issuer, so it can NEVER promote a different
+  // company's document on a shared host. Consulted ONLY on recognised
+  // regulator/exchange hosts, and ONLY as a fallback AFTER the three-tier
+  // title/URL/content identity check has missed — it rescues the common case
+  // where an exchange announcement PDF carries an opaque-hash URL, a generic
+  // cover-page title ("Authorised by: For personal use only") and bounded
+  // passage text that never repeats the issuer name, so none of the three text
+  // tiers can bind the filing to its own filer. Fail-open: absent/empty ⇒ exact
+  // pre-fix behaviour.
+  selfFiledUrls?: string[] | null;
 }
 
 // A related listed company / parent / peer of the target, as supplied from
@@ -268,6 +283,38 @@ function matchRegulatorHost(url: string): string | null {
     if (re.test(host)) return label;
   }
   return null;
+}
+
+// Canonicalise a URL for self-filed-document membership comparison. Lowercases,
+// drops the fragment, and trims a trailing slash so trivially-different renders
+// of the same filing URL compare equal. Query strings are KEPT (some exchange
+// repositories encode the filing id in the query, e.g. links.sgx.com FileID).
+// Invalid URLs fall back to a trimmed/lowercased raw compare.
+function normalizeUrlForMatch(url: string | null | undefined): string {
+  const raw = (url || "").trim();
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    u.hash = "";
+    let s = u.toString().toLowerCase();
+    if (s.endsWith("/")) s = s.slice(0, -1);
+    return s;
+  } catch {
+    return raw.toLowerCase().replace(/#.*$/, "").replace(/\/$/, "");
+  }
+}
+
+// True when `url` is in the issuer's caller-supplied self-filed document set.
+// The set is company-scoped (the single assessed issuer's own filings), so a
+// hit is an authoritative ownership assertion independent of the per-quote text.
+function isSelfFiledUrl(url: string, selfFiled: string[] | null | undefined): boolean {
+  if (!selfFiled || selfFiled.length === 0) return false;
+  const target = normalizeUrlForMatch(url);
+  if (!target) return false;
+  for (const s of selfFiled) {
+    if (normalizeUrlForMatch(s) === target) return true;
+  }
+  return false;
 }
 
 // ─── IR-platform / hosted-IR CDN patterns (R2) ───────────────────────────────
@@ -943,6 +990,25 @@ export function classifyProvenance(input: ProvenanceInput): ProvenanceResult {
         identitySignal: identity.signal,
       };
     }
+    // Rule 3b (2026-12, general issuer-resolution fix): the three-tier text
+    // identity check missed, but the caller has established — via company-scoped
+    // discovery — that THIS exact URL is the assessed issuer's OWN filing on this
+    // exchange/regulatory repository. This is the Woolworths-class case: an ASX
+    // announcement PDF whose opaque-hash URL, generic cover-page title and
+    // bounded passage text carry no issuer token, so title/URL/content all miss
+    // even though the document genuinely is the issuer's own primary disclosure.
+    // Binding here is SAFE because selfFiledUrls is scoped to the single assessed
+    // issuer: a DIFFERENT company's filing on the same shared host is not in this
+    // set and still falls through to third_party below.
+    if (isSelfFiledUrl(input.url, input.selfFiledUrls)) {
+      return {
+        provenance: "issuer",
+        reason: `regulator-hosted (${regulatorLabel}) + issuer self-filed document (company-scoped discovery binding)`,
+        regulatorHost: regulatorLabel,
+        irPlatformHost: null,
+        identitySignal: "url-path",
+      };
+    }
     // Regulator host but no identity signal — likely another issuer's filing
     // that was surfaced under this issuer by search-side entity confusion.
     return {
@@ -1367,4 +1433,95 @@ export function classifyEntityAttribution(
   }
 
   return { foreign: false, reason: "no related-entity attribution signal" };
+}
+
+// ─── Issuer self-filed document discovery (2026-12, general issuer fix) ───────
+//
+// Build the company-scoped set of the assessed issuer's OWN filings on
+// recognised exchange / regulatory repositories, by HOST corroboration across
+// the issuer's already-retrieved corpus. This is the general, topic-agnostic
+// remedy for the Woolworths-class defect: an issuer's own ASX announcement PDFs
+// carry opaque-hash URLs, generic cover-page titles ("Authorised by: For
+// personal use only") and bounded passage text that never repeats the issuer
+// name, so the three-tier title/URL/content identity check cannot bind them to
+// their own filer and they are discarded as an "unrelated" entity.
+//
+// Mechanism (mirrors the R5c IR-tenant propagation precedent): a regulator/
+// exchange HOST is accepted as THIS issuer's filing venue once AT LEAST ONE of
+// the issuer's corpus documents on that host resolves to the issuer by its own
+// identity (its title/URL/content names the company). Every corpus document on
+// that now-confirmed host is then returned as self-filed, so the sibling
+// opaque-titled filings inherit the venue binding earned by their named sibling.
+//
+// SAFETY / §8.3 generality:
+//   - Pure company DATA: the input is only this one issuer's retrieved corpus
+//     plus its identity fields; nothing framework/topic-specific is encoded.
+//   - Company-scoped: the set contains only URLs from THIS issuer's corpus, so
+//     it can never promote a different company's filing on the same shared host
+//     unless that URL was itself retrieved into this issuer's corpus.
+//   - Corroboration must be EARNED from a sibling's own identity — selfFiledUrls
+//     is intentionally NOT passed into the corroborating classify calls here, so
+//     the binding can never bootstrap itself (no circular confirmation).
+//   - Fail-open and total: never throws; an empty/zero-corroboration corpus
+//     returns [], reproducing exact pre-fix behaviour.
+export interface SelfFiledInput {
+  documents: Array<{ url: string; title?: string | null }>;
+  identity: {
+    companyDomain?: string | null;
+    relatedDomains?: string[] | null;
+    companyName?: string | null;
+    companyTicker?: string | null;
+    companyAliases?: string[] | null;
+    companyIsin?: string | null;
+    companySecCik?: string | null;
+    knownIrTenants?: Map<string, IrTenantBinding>;
+  };
+}
+
+export function buildSelfFiledUrls(input: SelfFiledInput): string[] {
+  const docs = input?.documents || [];
+  if (docs.length === 0) return [];
+  const id = input.identity || {};
+  // Group this issuer's corpus docs by regulator/exchange host; a host is
+  // "confirmed" once one of its docs names the issuer by its own identity.
+  const byHost = new Map<string, { urls: Set<string>; confirmed: boolean }>();
+  for (const d of docs) {
+    const url = (d?.url || "").trim();
+    if (!url) continue;
+    const host = hostOf(url);
+    if (!host) continue;
+    if (!matchRegulatorHost(url)) continue; // only exchange/regulatory repositories
+    let bucket = byHost.get(host);
+    if (!bucket) {
+      bucket = { urls: new Set<string>(), confirmed: false };
+      byHost.set(host, bucket);
+    }
+    bucket.urls.add(url);
+    if (bucket.confirmed) continue; // venue already corroborated; just collect URLs
+    try {
+      const prov = classifyProvenance({
+        url,
+        title: d.title ?? null,
+        content: null,
+        companyDomain: id.companyDomain ?? null,
+        relatedDomains: id.relatedDomains ?? null,
+        companyName: id.companyName ?? null,
+        companyTicker: id.companyTicker ?? null,
+        companyAliases: id.companyAliases ?? null,
+        companyIsin: id.companyIsin ?? null,
+        companySecCik: id.companySecCik ?? null,
+        knownIrTenants: id.knownIrTenants,
+        // selfFiledUrls intentionally omitted — corroboration must be earned
+        // from this doc's OWN identity, never from the set we are building.
+      });
+      if (prov.provenance === "issuer" && prov.regulatorHost) bucket.confirmed = true;
+    } catch {
+      /* fail-open: a classification error never confirms a venue */
+    }
+  }
+  const out: string[] = [];
+  for (const bucket of byHost.values()) {
+    if (bucket.confirmed) for (const u of bucket.urls) out.push(u);
+  }
+  return out;
 }
