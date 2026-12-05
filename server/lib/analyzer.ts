@@ -61,6 +61,7 @@ import {
   scoringPhysicalHazardTermRequiredEnabled,
   matchesPhysicalHazardTrack,
   decidePhysicalHazardGate,
+  physicalHazardTerms,
   scoringTopicTermRequiredEnabled,
   frameworkTopicTerms,
   decideTopicTermGate,
@@ -4270,6 +4271,10 @@ export async function analyzeCompanyMeasures(opts: {
           isPhysicalTrack,
           verdict: result.verdict,
           evidenceText,
+          // q4: source hazard vocabulary from framework config (opt-in) with a
+          // fail-open fallback to the compat-shim defaults. No-op for every
+          // framework that has not opted in (returns the same default list).
+          hazardTerms: physicalHazardTerms(framework),
         });
         if (gate.downgrade) {
           const prevVerdict = result.verdict;

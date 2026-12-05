@@ -288,7 +288,7 @@ export function computeOnboardingReadiness(frameworkConfig: any): OnboardingRead
       "Required tracks",
       tracksPresent,
       `requiredForTracks = [${(Array.isArray(tracksRaw) ? tracksRaw : []).map((t: any) => String(t)).join(", ")}].`,
-      "No requiredForTracks declared — the track completeness gate never fires. Set requiredForTracks to the list of tracks a measure must satisfy (e.g. [\"physical_climate\"]).",
+      "No requiredForTracks declared — the track completeness gate never fires. Set requiredForTracks to the list of tracks a measure must satisfy (e.g. [\"physical_climate\"]).", // q4-allow-token: illustrative example in user-facing readiness advice, not scoring vocabulary
     ),
   ];
 
