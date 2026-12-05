@@ -1097,13 +1097,46 @@ export async function storeTranscriptDocument(data: {
   return (docResult.rows[0] as any)?.id ?? null;
 }
 
-export async function recordFetchFailure(companyId: number, url: string, failureReason?: string) {
+/**
+ * Item 11e FIX3: best-effort persistence of http_status + blocking_marker on a
+ * failed-fetch row. FAIL OPEN — wrapped in try/catch so that if the columns do
+ * not exist at runtime (e.g. the migration has not been applied to this
+ * environment) the write is silently skipped and the caller's core failure
+ * accounting is never disturbed. Only writes when at least one value is present.
+ */
+export async function persistFetchFailureMarkers(
+  companyId: number,
+  url: string,
+  httpStatus?: number | null,
+  blockingMarker?: string | null,
+) {
+  if ((httpStatus == null) && !blockingMarker) return;
+  try {
+    await db.execute(sql`
+      UPDATE documents SET
+        http_status = COALESCE(${httpStatus ?? null}, http_status),
+        blocking_marker = COALESCE(${blockingMarker || null}, blocking_marker)
+      WHERE company_id = ${companyId} AND url = ${url}
+    `);
+  } catch {
+    // Columns absent / not migrated — diagnostics only, never fatal.
+  }
+}
+
+export async function recordFetchFailure(
+  companyId: number,
+  url: string,
+  failureReason?: string,
+  httpStatus?: number | null,
+  blockingMarker?: string | null,
+) {
   await db.execute(sql`
     UPDATE documents SET fetch_failures = fetch_failures + 1,
     fetch_status = CASE WHEN fetch_failures + 1 >= 3 THEN 'dead' ELSE 'pending' END,
     failure_reason = COALESCE(${failureReason || null}, failure_reason)
     WHERE company_id = ${companyId} AND url = ${url}
   `);
+  await persistFetchFailureMarkers(companyId, url, httpStatus, blockingMarker);
 }
 
 /**
@@ -1115,12 +1148,19 @@ export async function recordFetchFailure(companyId: number, url: string, failure
  * loop from burning multiple passes — and minutes of the fetch budget — on URLs
  * that are effectively unreachable.
  */
-export async function recordFetchDead(companyId: number, url: string, failureReason?: string) {
+export async function recordFetchDead(
+  companyId: number,
+  url: string,
+  failureReason?: string,
+  httpStatus?: number | null,
+  blockingMarker?: string | null,
+) {
   await db.execute(sql`
     UPDATE documents SET fetch_failures = 3, fetch_status = 'dead',
     failure_reason = COALESCE(${failureReason || null}, failure_reason)
     WHERE company_id = ${companyId} AND url = ${url}
   `);
+  await persistFetchFailureMarkers(companyId, url, httpStatus, blockingMarker);
 }
 
 /**

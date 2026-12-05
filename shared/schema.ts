@@ -367,6 +367,13 @@ export const documents = pgTable("documents", {
   // commitment-type measures require first-party support.
   sourceType: text("source_type"), // "first_party" | "third_party" | null (legacy)
   failureReason: text("failure_reason"), // blocked_403 | not_found_404 | timeout | empty_after_render | paywall_401 | transient | null
+  // Item 11e FIX3 (additive, nullable): raw HTTP status + a compact blocking
+  // marker recorded on EVERY failed fetch, so download failures can be bucketed
+  // (paywall / forbidden / not_found / rate_limited / server_error / timeout /
+  // circuit_open / …) without inference. Never read by scoring — diagnostics only.
+  // Written fail-open: the DB write tolerates these columns being absent at runtime.
+  httpStatus: integer("http_status"),
+  blockingMarker: text("blocking_marker"),
   // WP02/A1 (additive): extraction completeness of a successfully-fetched doc.
   // "complete" | "partial" | "empty" | null (legacy = completeness-unknown).
   // Never read by scoring/analyzer — research-state accounting only, so verdicts

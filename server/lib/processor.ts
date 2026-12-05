@@ -16,7 +16,15 @@ import { fileURLToPath } from "url";
 import { capDocumentText } from "./doc-size-guard";
 import { extractionRetryFallback, extractionRetryBudget } from "./scoring-fix-flags.js";
 import { mayRetryExtraction } from "./retrieval-funnel.js";
-import { classifyFetchError, computeBackoffDelay } from "./fetch-retry-policy.js";
+import { classifyFetchError, computeBackoffDelay, statusOf } from "./fetch-retry-policy.js";
+import { getFetchHostPolicy, resolveSecUserAgent } from "./fetch-host-policy.js";
+import { classifyProvenance, isPaywallAggregatorHost, hostOf, hostInList } from "./source-provenance.js";
+import {
+  paceHost,
+  canRequestHost,
+  recordHostFailure,
+  recordHostSuccess,
+} from "./fetch-host-runtime.js";
 import {
   isCreditExhaustionError,
   recordCreditExhaustion,
@@ -148,8 +156,14 @@ const USER_AGENT =
 // UA + Accept-Encoding, plain HTTP fetches of SEC documents succeed, which means
 // no Chromium browser fallback is needed for the dominant document source and
 // the worker avoids fork-exhaustion ("spawn /usr/bin/chromium EAGAIN").
-const SEC_USER_AGENT =
-  process.env.SEC_USER_AGENT || "CompanyIQ Research admin@pullcite.com";
+// Item 11e FIX1(a): the SEC/EDGAR Fair-Access User-Agent is now resolved from the
+// host policy (server/config/fetch-host-policy.json) via resolveSecUserAgent,
+// which still honours env SEC_USER_AGENT / SEC_UA_APP / SEC_UA_CONTACT first for
+// backward compatibility. Resolved lazily (per fetch) so config/env changes apply
+// without a process restart and so an absent config falls back safely.
+function secUserAgent(): string {
+  return resolveSecUserAgent();
+}
 
 function isSecHost(url: string): boolean {
   try {
@@ -245,7 +259,7 @@ async function canonicalizeSecMirrorUrl(url: string): Promise<string> {
     for (let attempt = 0; attempt < 4; attempt++) {
       const r = await axios.get("https://efts.sec.gov/LATEST/search-index", {
         params: { q: `"${dashed}"` },
-        headers: { "User-Agent": SEC_USER_AGENT, Accept: "application/json" },
+        headers: { "User-Agent": secUserAgent(), Accept: "application/json" },
         timeout: 15000,
         validateStatus: () => true,
       });
@@ -303,24 +317,77 @@ const USER_AGENTS = [
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 ];
 
+// Item 11e FIX3: derive a compact, host-agnostic "blocking marker" for a failed
+// fetch from the HTTP status + error class + host policy. Persisted alongside
+// http_status so failures can be bucketed (paywall vs not-found vs anti-bot vs
+// transient) without guessing after the fact. Pure.
+export function blockingMarkerFor(error: any, url: string): string {
+  const status = statusOf(error);
+  const host = hostOf(url);
+  const policy = getFetchHostPolicy();
+  if (status === 401 || status === 402) return "paywall";
+  if (status === 403) {
+    return isPaywallAggregatorHost(host, policy) ? "paywall" : "forbidden";
+  }
+  if (status === 404 || status === 410) return "not_found";
+  if (status === 429) return "rate_limited";
+  if (status != null && status >= 500) return "server_error";
+  const klass = classifyFetchError(error);
+  if (klass.klass === "timeout") return "timeout";
+  if (klass.klass === "connection") return "connection";
+  if (isPaywallAggregatorHost(host, policy)) return "paywall";
+  return "unknown";
+}
+
 async function fetchWithRetry(
   url: string,
-  opts: { responseType?: "arraybuffer" | "text"; maxAttempts?: number } = {}
+  opts: { responseType?: "arraybuffer" | "text"; maxAttempts?: number; issuerHosts?: readonly string[] } = {}
 ): Promise<{ data: any; contentType: string }> {
-  let lastError: Error | null = null;
+  let lastError: any = null;
   // Rewrite IR-portal SEC-mirror URLs (WAF-blocked) to canonical EDGAR URLs
   // (plain HTTP, no browser needed) BEFORE attempting the fetch.
   url = await canonicalizeSecMirrorUrl(url);
+
+  // Item 11e FIX2: provenance-aware fetch budget. Company-owned + regulatory
+  // documents are primary sources worth a larger budget (time + byte ceiling);
+  // third-party keeps the base budget. Multipliers come from the host policy and
+  // FAIL OPEN to 1.0 (unchanged) when absent. Regulatory provenance is detectable
+  // from the URL alone; company-owned additionally needs the caller's issuerHosts.
+  const policy = getFetchHostPolicy();
+  const provenance = classifyProvenance(url, opts.issuerHosts ?? [], policy);
+  const rawMult = policy.budgetMultipliers[provenance];
+  const budgetMult = Number.isFinite(rawMult) && rawMult! > 0 ? rawMult! : 1.0;
+
+  // Item 11e FIX4: paywalled / aggregator hosts are terminal on failure — a retry
+  // cannot get past a hard paywall or an aggregator block, it only burns budget.
+  // Force a single attempt for such hosts (host list is DATA; fail open to normal).
+  const host = hostOf(url);
+  const paywalled = isPaywallAggregatorHost(host, policy);
+
   // Binary (PDF) fetches default to a single attempt: a WAF that hangs will hang
   // again on retry, and the retry would consume the per-document budget that the
   // browser-PDF fallback needs. Callers can override.
-  const maxAttempts = opts.maxAttempts ?? (opts.responseType === "arraybuffer" ? 1 : MAX_RETRIES);
+  let maxAttempts = opts.maxAttempts ?? (opts.responseType === "arraybuffer" ? 1 : MAX_RETRIES);
+  if (paywalled) maxAttempts = 1;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    // Item 11e FIX1(c): time-windowed, auto-resetting per-host circuit breaker.
+    // When a host's circuit is OPEN we skip the request (and leave the URL
+    // retryable on a later pass) instead of hammering a failing host. The breaker
+    // auto half-opens after the cooldown, so SEC is never locked out for the run.
+    if (!canRequestHost(url)) {
+      const e: any = new TransientFetchError(`Host circuit open for ${host}`);
+      e.blockingMarker = "circuit_open";
+      e.httpStatus = null;
+      throw e;
+    }
     try {
       const sec = isSecHost(url);
+      // Item 11e FIX1(b): per-host request pacing (min interval) keeps SEC/EDGAR
+      // within Fair Access (≤10 req/s). No-op for unpaced hosts.
+      await paceHost(url, policy);
       // Harden fetch: rotate User-Agent on retry to reduce fingerprint-based blocking
-      const ua = sec ? SEC_USER_AGENT : USER_AGENTS[attempt % USER_AGENTS.length];
+      const ua = sec ? secUserAgent() : USER_AGENTS[attempt % USER_AGENTS.length];
       // Instruction 18: Full realistic-browser HTTP headers for all fetches.
       // Present a plausible-Chrome fingerprint to WAF-defended hosts.
       const headers: Record<string, string> = {
@@ -342,23 +409,36 @@ async function fetchWithRetry(
         ...(sec ? {} : { "Referer": (() => { try { return new URL(url).origin + "/"; } catch { return ""; } })() }),
       };
       const isBinary = opts.responseType === "arraybuffer";
+      // Item 11e FIX2: scale the time + byte ceiling by the provenance multiplier
+      // (1.0 for third-party ⇒ unchanged). The byte ceiling is also hard-capped so
+      // a large multiplier cannot blow memory.
+      const baseTimeout = isBinary ? FETCH_TIMEOUT_BINARY : FETCH_TIMEOUT;
+      const timeout = Math.round(baseTimeout * budgetMult);
+      const maxBytes = Math.min(256 * 1024 * 1024, Math.round(64 * 1024 * 1024 * budgetMult));
       const response = await axios.get(url, {
         headers,
-        timeout: isBinary ? FETCH_TIMEOUT_BINARY : FETCH_TIMEOUT,
+        timeout,
         responseType: opts.responseType || "text",
         maxRedirects: 5,
         // Allow large reports (annual reports can exceed 25 MB).
-        maxContentLength: 64 * 1024 * 1024,
-        maxBodyLength: 64 * 1024 * 1024,
+        maxContentLength: maxBytes,
+        maxBodyLength: maxBytes,
         validateStatus: (status) => status < 400,
       });
 
+      recordHostSuccess(url);
       return {
         data: response.data,
         contentType: String(response.headers["content-type"] || ""),
       };
     } catch (error: any) {
       lastError = error;
+      // Item 11e FIX3: stamp http status + a compact blocking marker on the error so
+      // the caller's failed-fetch write path can persist them (fail-open at the DB).
+      error.httpStatus = statusOf(error);
+      error.blockingMarker = blockingMarkerFor(error, url);
+      // Item 11e FIX1(c): feed the per-host circuit breaker.
+      recordHostFailure(url);
       // Item 11e fix #1: do not burn the attempt budget on hard client errors
       // (404/401/403/410/…). Only transient failures (timeouts, 429, 5xx,
       // connection resets) are worth retrying.
