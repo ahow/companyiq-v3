@@ -29,6 +29,14 @@ import type { CanonicalRuleTrace } from "./canonical-rule.js";
 
 /** A single evidence passage bound to a decision (a verbatim quote + its source). */
 export interface DecisionTraceEvidence {
+  /**
+   * Stable, content-derived passage ID (see {@link derivePassageId}): a short hash
+   * of the normalized quote + its source URL/label. The SAME passage content yields
+   * the SAME id across rebuilds, so a scored cell's pack can be matched/verified
+   * offline. ADDITIVE — older persisted traces predate this field, so readers must
+   * treat it as optional (`id?`) even though every new writer sets it.
+   */
+  id: string;
   quote: string;
   source: string;
   sourceUrl?: string;
@@ -76,6 +84,16 @@ export interface DecisionTrace {
   verdict: string;
   /** Evidence passages bound to THIS decision (diagnostic sidecar quotes excluded). */
   evidencePassages: DecisionTraceEvidence[];
+  /**
+   * Deterministic content hash of the FULL ORDERED evidence pack bound to this
+   * decision (see {@link computeEvidencePackHash}): a sha256 over the ordered list
+   * of passage IDs. Lets the exact pack that produced this score be verified
+   * offline — identical ordered packs hash identically; any change in pack content
+   * or passage ORDER changes the hash. "" for a decision with no bound passages.
+   * ADDITIVE — older persisted traces predate this field; readers must tolerate its
+   * absence.
+   */
+  evidencePackHash: string;
   /** The clauses the bound evidence is tied to (the canonical rule's clausesUsed). */
   evidenceBoundToClauses: string[];
   /** Any operator override recorded on the decision (never mutates the outcome). */
@@ -189,6 +207,73 @@ function isDiagnosticQuote(q: { sourceUrl?: string } | null | undefined): boolea
 const POSITIVE_VERDICTS = new Set(["Yes", "Partial"]);
 const INDETERMINATE_VERDICTS = new Set(["Insufficient evidence", "Scoring error"]);
 
+// ── Stable passage IDs + deterministic evidence-pack hash (offline replay) ────
+//
+// WHY: decision_trace.evidencePassages historically stored only {quote, source,
+// sourceUrl}. That is lossy for offline replay — a cell's exact evidence pack
+// cannot be matched/verified later because rebuilt packs differ from the original.
+// These helpers add (a) a stable, content-derived ID per passage, and (b) a
+// deterministic hash of the full ORDERED pack, so the exact pack that produced a
+// score can be reconstructed and verified offline.
+//
+// Both are PURE / DB-FREE and reuse the module's existing sha256 approach
+// (`createHash`, as in computeFrameworkContentHash and prep-compute-cache's
+// buildVerdictCacheKey). Field separator U+0001 never appears in a quote/URL or a
+// sha256 hex digest, so distinct inputs cannot alias to the same joined string.
+
+/** Separator that cannot appear in a quote, URL, or sha256 hex digest. */
+const PASSAGE_FIELD_SEP = "\u0001";
+
+/**
+ * Normalize passage text for hashing: trim and collapse all runs of whitespace
+ * (incl. newlines/tabs introduced by PDF flattening or re-chunking) to a single
+ * space. This makes the ID robust to cosmetic whitespace differences between the
+ * original pack and a rebuilt one, while remaining content-faithful.
+ */
+function normalizePassageText(s: string | null | undefined): string {
+  return (s ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** Normalize a passage source/URL for hashing: trim + lowercase (URLs/labels are
+ *  case-insensitive for identity purposes here). */
+function normalizePassageSource(s: string | null | undefined): string {
+  return (s ?? "").trim().toLowerCase();
+}
+
+/**
+ * Derive a STABLE, content-derived passage ID from a quote + its source. The same
+ * normalized (quote, sourceUrl||source) pair always yields the same ID, so a
+ * passage keeps its ID across pack rebuilds (enabling offline replay matching).
+ * Returns a 16-hex-char digest prefixed `p:` (e.g. "p:1a2b3c4d5e6f7a8b").
+ * Pure; never throws.
+ */
+export function derivePassageId(passage: {
+  quote?: string | null;
+  text?: string | null;
+  source?: string | null;
+  sourceUrl?: string | null;
+}): string {
+  const quote = normalizePassageText(passage.quote ?? passage.text);
+  // Prefer the URL as the source identity; fall back to the human-readable source.
+  const src = normalizePassageSource(passage.sourceUrl ?? passage.source);
+  const payload = `${quote}${PASSAGE_FIELD_SEP}${src}`;
+  return "p:" + createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+/**
+ * Compute the DETERMINISTIC hash of the full ORDERED evidence pack from its
+ * passage IDs (in order). Identical ordered ID lists hash identically; any change
+ * to the passages OR their order changes the hash. Returns a 32-hex-char sha256
+ * digest, or "" for an empty pack (no bound passages). Pure; never throws.
+ */
+export function computeEvidencePackHash(passageIds: string[]): string {
+  if (!Array.isArray(passageIds) || passageIds.length === 0) return "";
+  return createHash("sha256")
+    .update(passageIds.join(PASSAGE_FIELD_SEP))
+    .digest("hex")
+    .slice(0, 32);
+}
+
 /**
  * Build the per-decision traceability record for one scored measure. Pure; safe on
  * the scoring/persistence path. `canonicalRuleTrace` is the trace already attached
@@ -211,15 +296,22 @@ export function buildDecisionTrace(input: {
   const trace = input.canonicalRuleTrace ?? null;
   const diagnostics: string[] = [];
 
-  // Bind ONLY real evidence passages (drop diagnostic sidecar quotes).
+  // Bind ONLY real evidence passages (drop diagnostic sidecar quotes). Each passage
+  // gets a STABLE content-derived id (derivePassageId) so the pack can be matched
+  // offline; the order is preserved for the pack hash below.
   const evidencePassages: DecisionTraceEvidence[] = (input.quotes || [])
     .filter((q) => q && typeof q.text === "string" && q.text.trim().length > 0 && !isDiagnosticQuote(q))
     .map((q) => ({
+      id: derivePassageId({ quote: q.text, source: q.source, sourceUrl: q.sourceUrl }),
       quote: q.text,
       source: q.source,
       ...(q.sourceUrl ? { sourceUrl: q.sourceUrl } : {}),
       ...(typeof q.page === "number" ? { page: q.page } : {}),
     }));
+
+  // Deterministic hash of the full ORDERED pack (over the passage IDs in order), so
+  // the exact evidence pack that produced this score can be verified offline.
+  const evidencePackHash = computeEvidencePackHash(evidencePassages.map((p) => p.id));
 
   // FAIL-LOUD 1: a decision must have a bound canonical rule.
   if (!trace) {
@@ -280,6 +372,7 @@ export function buildDecisionTrace(input: {
     fallbackReason,
     verdict: input.verdict,
     evidencePassages,
+    evidencePackHash,
     evidenceBoundToClauses: trace?.clausesUsed ?? [],
     override: input.override ?? trace?.override ?? null,
     validation: { flaggedForReview, status },

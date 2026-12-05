@@ -82,6 +82,14 @@ export interface GateFailure {
 export interface DocumentSegment {
   id: string;
   text: string;
+  /**
+   * The segment's own document URL, parsed from the pack's `--- DOCUMENT:
+   * title [url] ---` header (2026-12 source-URL-drop fix). Carried so a quote
+   * attributed to (or rescued from) this segment can persist the authoritative
+   * sourceUrl instead of losing it. Optional/fail-open: undefined when the pack
+   * header had no URL.
+   */
+  url?: string;
 }
 
 /** Policy version for the evidence gate. `v2` is the hardened default. */
@@ -148,6 +156,12 @@ export interface ResearchRecord {
 export interface QuoteInput {
   text: string;
   source: string;
+  /**
+   * Optional authoritative document URL for the quote (2026-12 source-URL-drop
+   * fix). Carried through the gate so a kept, relabelled or rescued quote keeps
+   * its sourceUrl instead of surviving with only a `source` label.
+   */
+  sourceUrl?: string;
 }
 
 export interface GateParams {
@@ -480,7 +494,7 @@ export function parsePackSegments(packText: string): DocumentSegment[] {
     const end = i + 1 < headers.length ? headers[i + 1].startIdx : packText.length;
     const id = headers[i].title || headers[i].url;
     if (!id) continue;
-    segments.push({ id, text: packText.slice(start, end) });
+    segments.push({ id, text: packText.slice(start, end), url: headers[i].url || undefined });
   }
   return segments;
 }
@@ -621,10 +635,10 @@ function researchTokens(policy: GatePolicyVersion, s: string): string[] {
 export function researchCandidatePassages(
   segments: DocumentSegment[],
   packText: string,
-): Array<{ text: string; source: string }> {
+): Array<{ text: string; source: string; sourceUrl?: string }> {
   const searchSegs: DocumentSegment[] =
     segments && segments.length > 0 ? segments : [{ id: "pack", text: packText || "" }];
-  const out: Array<{ text: string; source: string }> = [];
+  const out: Array<{ text: string; source: string; sourceUrl?: string }> = [];
   for (const seg of searchSegs) {
     // Drop the DOCUMENT header line so it never becomes a candidate passage.
     const body = (seg.text || "").replace(/--- DOCUMENT: .+? \[.+?\] ---/g, " ");
@@ -632,7 +646,9 @@ export function researchCandidatePassages(
       .split(/(?<=[.!?])\s+|\n+/)
       .map((s) => s.trim())
       .filter((s) => s.length >= 40 && s.length <= 600);
-    for (const sent of sentences) out.push({ text: sent, source: seg.id });
+    // Carry the segment's own URL so a rescued passage keeps its authoritative
+    // sourceUrl instead of surviving with only a title label (2026-12 fix).
+    for (const sent of sentences) out.push({ text: sent, source: seg.id, sourceUrl: seg.url });
   }
   return out;
 }
@@ -650,7 +666,7 @@ export function researchBestPassage(
   criteria: string[],
   segments: DocumentSegment[],
   packText: string,
-): { text: string; source: string; overlap: number } | null {
+): { text: string; source: string; sourceUrl?: string; overlap: number } | null {
   const terms = new Set<string>();
   for (const c of criteria || []) for (const t of researchTokens(policy, c)) terms.add(t);
   if (terms.size === 0) return null;
@@ -663,7 +679,7 @@ export function researchBestPassage(
   const MIN_RATIO = Number(process.env.REPAIR_MIN_OVERLAP_RATIO ?? "0.34") || 0.34;
   const requiredOverlap = Math.max(MIN_TOKENS, Math.ceil(MIN_RATIO * Math.min(terms.size, 6)));
 
-  let best: { text: string; source: string } | null = null;
+  let best: { text: string; source: string; sourceUrl?: string } | null = null;
   let bestScore = 0;
   for (const cand of researchCandidatePassages(segments, packText)) {
     const toks = new Set(researchTokens(policy, cand.text));
@@ -671,7 +687,7 @@ export function researchBestPassage(
     for (const t of terms) if (toks.has(t)) overlap++;
     if (overlap > bestScore) {
       bestScore = overlap;
-      best = { text: cand.text, source: cand.source };
+      best = { text: cand.text, source: cand.source, sourceUrl: cand.sourceUrl };
     }
   }
   // Integrity fix: a single shared keyword (bestScore === 1 with the old
@@ -779,6 +795,10 @@ export function gateEvidenceWithRepair<Q extends QuoteInput>(
     const reasons: GateFailureReason[] = [];
     let authoritative = false;
     let repairedSource: string | null = null;
+    // When a quote is relabelled to the segment that actually contains it, carry
+    // that segment's own URL so the persisted sourceUrl matches the corrected
+    // source label instead of keeping a stale/absent one (2026-12 fix).
+    let repairedSourceUrl: string | null = null;
 
     const packOk = checkProvenanceWithPolicy(policy, text, packText);
 
@@ -800,6 +820,7 @@ export function gateEvidenceWithRepair<Q extends QuoteInput>(
         );
         if (repairedSeg) {
           repairedSource = repairedSeg.id;
+          repairedSourceUrl = repairedSeg.url ?? null;
           repairs.push({ quoteText: text, originalSource: source, repairedTo: repairedSeg.id });
           authoritative = true;
         } else {
@@ -827,7 +848,17 @@ export function gateEvidenceWithRepair<Q extends QuoteInput>(
 
     if (reasons.length === 0) {
       quotesValid++;
-      keptQuotes.push(repairedSource ? ({ ...q, source: repairedSource } as Q) : q);
+      keptQuotes.push(
+        repairedSource
+          ? ({
+              ...q,
+              source: repairedSource,
+              // Keep the corrected segment's URL when known; else preserve any
+              // existing sourceUrl on the quote (never overwrite with nothing).
+              ...(repairedSourceUrl ? { sourceUrl: repairedSourceUrl } : {}),
+            } as Q)
+          : q,
+      );
     } else {
       failures.push({ quoteText: text, source, reasons });
       if (!strictStrip) keptQuotes.push(q);
@@ -870,7 +901,7 @@ export function gateEvidenceWithRepair<Q extends QuoteInput>(
             // Replace the stripped (unprovenanced) quotes with the repaired one.
             keptQuotes.length = 0;
           }
-          keptQuotes.push({ text: found.text, source: found.source } as unknown as Q);
+          keptQuotes.push({ text: found.text, source: found.source, ...(found.sourceUrl ? { sourceUrl: found.sourceUrl } : {}) } as unknown as Q);
           quotesValid++;
           score = 1;
         } else {
@@ -907,7 +938,7 @@ export function gateEvidenceWithRepair<Q extends QuoteInput>(
           // Replace the stripped (unprovenanced) quotes with the repaired one.
           keptQuotes.length = 0;
         }
-        keptQuotes.push({ text: found.text, source: found.source } as unknown as Q);
+        keptQuotes.push({ text: found.text, source: found.source, ...(found.sourceUrl ? { sourceUrl: found.sourceUrl } : {}) } as unknown as Q);
         quotesValid++;
         score = 1;
       }

@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import {
   buildDecisionTrace,
   computeFrameworkContentHash,
+  derivePassageId,
+  computeEvidencePackHash,
 } from "./decision-trace.js";
 import type { CanonicalRuleTrace } from "./canonical-rule.js";
 
@@ -328,4 +330,114 @@ test("withCascadeInTrace still parses legacy bare-number votes (backward compat)
   const out = withCascadeInTrace(dt, legacyCascade, "deepseek+glm-4.6-zai") as any;
   assert.deepEqual(out.cascade.votes, [0, 0], "legacy numeric votes preserved as-is");
   assert.equal(out.cascade.votes[0].citedPassageIds, undefined, "no cited passages on legacy entries");
+});
+
+// ── BRANCH B: stable passage IDs + deterministic evidence-pack hash ─────────────
+// Proves: (a) passage IDs are stable/deterministic for identical passage content;
+// (b) the pack hash is deterministic for the same ordered pack and changes when the
+// pack changes; (c) a decision_trace produced by the scoring/persistence path
+// (buildDecisionTrace, called verbatim from pipeline.ts) carries ids + a non-empty
+// evidencePackHash after scoring. No DB, no real API calls (graders are mocked as
+// the quotes they would return).
+
+test("(a) derivePassageId is stable/deterministic for identical passage content", () => {
+  const p = { quote: "We maintain a board-level risk committee.", source: "Annual Report 2024", sourceUrl: "https://ex.com/ar.pdf" };
+  const id1 = derivePassageId(p);
+  // A freshly-rebuilt pack: same content but cosmetic whitespace differences.
+  const id2 = derivePassageId({ quote: "  We maintain a   board-level\nrisk committee.  ", source: "Annual Report 2024", sourceUrl: "HTTPS://EX.COM/ar.pdf" });
+  assert.equal(id1, id2, "same normalized quote+source ⇒ same id across rebuilds");
+  assert.match(id1, /^p:[0-9a-f]{16}$/, "id is the documented p:<16 hex> shape");
+  // Different quote content ⇒ different id.
+  assert.notEqual(id1, derivePassageId({ ...p, quote: "A different passage entirely." }), "quote change ⇒ new id");
+  // Different source ⇒ different id (same quote).
+  assert.notEqual(id1, derivePassageId({ ...p, sourceUrl: "https://ex.com/other.pdf" }), "source change ⇒ new id");
+});
+
+test("(a') derivePassageId accepts the {text} shape used on the scoring path", () => {
+  const viaText = derivePassageId({ text: "same content", source: "Doc", sourceUrl: "u" });
+  const viaQuote = derivePassageId({ quote: "same content", source: "Doc", sourceUrl: "u" });
+  assert.equal(viaText, viaQuote, "text and quote fields are interchangeable inputs");
+});
+
+test("(b) computeEvidencePackHash is deterministic for the same ORDERED pack and order-sensitive", () => {
+  const ids = ["p:aaaaaaaaaaaaaaaa", "p:bbbbbbbbbbbbbbbb", "p:cccccccccccccccc"];
+  const h = computeEvidencePackHash(ids);
+  assert.equal(h, computeEvidencePackHash([...ids]), "same ordered ids ⇒ same hash");
+  assert.match(h, /^[0-9a-f]{32}$/, "pack hash is 32 hex chars");
+  // Reordering the SAME passages changes the hash (order is part of pack identity).
+  assert.notEqual(h, computeEvidencePackHash([ids[1], ids[0], ids[2]]), "reordered pack ⇒ different hash");
+  // Adding/removing a passage changes the hash.
+  assert.notEqual(h, computeEvidencePackHash(ids.slice(0, 2)), "removed passage ⇒ different hash");
+  assert.notEqual(h, computeEvidencePackHash([...ids, "p:dddddddddddddddd"]), "added passage ⇒ different hash");
+  // Empty pack ⇒ deterministic empty-string sentinel.
+  assert.equal(computeEvidencePackHash([]), "", "empty pack ⇒ empty-string hash");
+});
+
+test("(c) buildDecisionTrace carries passage ids + a deterministic evidencePackHash after scoring", () => {
+  // Mock graders returned these two quotes for a Yes verdict.
+  const quotes = [
+    { text: "We maintain a board-level risk committee.", source: "Annual Report 2024", sourceUrl: "https://ex.com/ar.pdf" },
+    { text: "The committee met four times in 2024.", source: "Annual Report 2024", sourceUrl: "https://ex.com/ar.pdf", page: 42 },
+  ];
+  const trace = buildDecisionTrace({
+    companyId: 7, measureId: "2.3", verdict: "Yes",
+    quotes, canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "fwhash",
+  });
+
+  // Every bound passage carries a stable content-derived id, keeping quote/source.
+  assert.equal(trace.evidencePassages.length, 2);
+  for (let i = 0; i < quotes.length; i++) {
+    const p = trace.evidencePassages[i];
+    assert.match(p.id, /^p:[0-9a-f]{16}$/, "each passage has a p:<16 hex> id");
+    assert.equal(p.id, derivePassageId(quotes[i]), "id matches the pure derivation of its content");
+    assert.equal(p.quote, quotes[i].text, "existing quote field preserved");
+    assert.equal(p.source, quotes[i].source, "existing source field preserved");
+    assert.equal(p.sourceUrl, quotes[i].sourceUrl, "existing sourceUrl field preserved");
+  }
+  assert.equal(trace.evidencePassages[1].page, 42, "existing page field preserved");
+
+  // The trace carries a non-empty pack hash equal to the hash of its ordered ids.
+  assert.match(trace.evidencePackHash, /^[0-9a-f]{32}$/, "evidencePackHash present (32 hex)");
+  assert.equal(
+    trace.evidencePackHash,
+    computeEvidencePackHash(trace.evidencePassages.map((p) => p.id)),
+    "pack hash is the deterministic hash of the ordered passage ids",
+  );
+
+  // Determinism end-to-end: re-scoring the identical pack reproduces the hash.
+  const trace2 = buildDecisionTrace({
+    companyId: 7, measureId: "2.3", verdict: "Yes",
+    quotes, canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "fwhash",
+  });
+  assert.equal(trace2.evidencePackHash, trace.evidencePackHash, "identical pack ⇒ identical pack hash");
+
+  // A changed pack (extra passage) changes the cell's pack hash.
+  const traceChanged = buildDecisionTrace({
+    companyId: 7, measureId: "2.3", verdict: "Yes",
+    quotes: [...quotes, { text: "An additional disclosure.", source: "ESG Report", sourceUrl: "https://ex.com/esg.pdf" }],
+    canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "fwhash",
+  });
+  assert.notEqual(traceChanged.evidencePackHash, trace.evidencePackHash, "changed pack ⇒ changed pack hash");
+});
+
+test("(c') backward compatible: a No verdict with no passages yields empty pack hash and no throw", () => {
+  const trace = buildDecisionTrace({
+    companyId: 1, measureId: "9.9", verdict: "No",
+    quotes: [], canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "h",
+  });
+  assert.deepEqual(trace.evidencePassages, [], "no bound passages");
+  assert.equal(trace.evidencePackHash, "", "empty pack ⇒ empty-string hash (reader-safe)");
+});
+
+test("(c'') diagnostic sidecar quotes are excluded from ids and the pack hash", () => {
+  const trace = buildDecisionTrace({
+    companyId: 1, measureId: "9.9", verdict: "Yes",
+    quotes: [
+      { text: "real evidence", source: "Doc", sourceUrl: "https://ex.com/d.pdf" },
+      { text: "diagnostic note", source: "diag", sourceUrl: "diag://notes" },
+    ],
+    canonicalRuleTrace: substantiveTrace(), frameworkId: 13, frameworkHash: "h",
+  });
+  assert.equal(trace.evidencePassages.length, 1, "diagnostic quote excluded");
+  assert.equal(trace.evidencePackHash, computeEvidencePackHash([trace.evidencePassages[0].id]));
 });
