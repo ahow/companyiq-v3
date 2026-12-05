@@ -147,3 +147,40 @@ test("frameworkActiveGuardEnabled: default OFF; opt-in via 1/true/on/yes", () =>
   if (prev === undefined) delete process.env.FRAMEWORK_ACTIVE_GUARD;
   else process.env.FRAMEWORK_ACTIVE_GUARD = prev;
 });
+
+// --- Batch-creation gate (PR #95 review): the /analyze route evaluates the SAME
+// pure guard upfront before creating the batch, with experiment signals
+// { allowInactiveFramework } from the request body. These lock that contract.
+test("batch-create gate: guard ON + inactive framework → REFUSED upfront (one message)", () => {
+  const d = evaluateFrameworkActiveGuard({
+    framework: { id: 27, name: "AI Mgmt (old)", isActive: false },
+    frameworkId: 27,
+    guardEnabled: true,
+    experiment: { allowInactiveFramework: false },
+  });
+  assert.equal(d.allowed, false);
+  assert.equal(d.reason, "inactive-framework");
+  assert.match(d.message ?? "", /inactive/i);
+});
+
+test("batch-create gate: allowInactiveFramework=true bypasses (experiment batch)", () => {
+  const d = evaluateFrameworkActiveGuard({
+    framework: { id: 27, name: "AI Mgmt (old)", isActive: false },
+    frameworkId: 27,
+    guardEnabled: true,
+    experiment: { allowInactiveFramework: true },
+  });
+  assert.equal(d.allowed, true);
+  assert.equal(d.reason, "experiment");
+});
+
+test("batch-create gate: active framework proceeds", () => {
+  const d = evaluateFrameworkActiveGuard({
+    framework: { id: 26, name: "Physical Climate Resilience", isActive: true },
+    frameworkId: 26,
+    guardEnabled: true,
+    experiment: { allowInactiveFramework: false },
+  });
+  assert.equal(d.allowed, true);
+  assert.equal(d.reason, "active");
+});
