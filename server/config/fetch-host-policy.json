@@ -1,0 +1,63 @@
+{
+  "_comment": "Download-resilience host policy (item11e fixes). DATA, not code: edit these lists without touching the fetch engine. All consumers FAIL OPEN when a list is absent/empty (normal retry, no pacing, base budget). Hosts are matched as registrable-domain suffixes (a host matches an entry when it equals it or ends with '.'+entry).",
+
+  "secUserAgent": {
+    "_comment": "SEC/EDGAR Fair Access requires a descriptive User-Agent of the form '<app/company> <contact-email>'. Override wholesale with env SEC_USER_AGENT, or the parts with SEC_UA_APP / SEC_UA_CONTACT. The default contact is a role address, not a person.",
+    "app": "CompanyIQ Research",
+    "contact": "research@companyiq.online"
+  },
+
+  "regulatorHosts": [
+    "sec.gov",
+    "efts.sec.gov",
+    "asx.com.au",
+    "announcements.asx.com.au",
+    "londonstockexchange.com",
+    "rns-pdf.londonstockexchange.com",
+    "sedar.com",
+    "sedarplus.ca",
+    "filings.xbrl.org",
+    "data.fca.org.uk",
+    "find-and-update.company-information.service.gov.uk",
+    "jpx.co.jp",
+    "hkexnews.hk",
+    "bseindia.com",
+    "nseindia.com"
+  ],
+
+  "paywallAggregatorHosts": [
+    "wsj.com",
+    "ft.com",
+    "bloomberg.com",
+    "reuters.com",
+    "seekingalpha.com",
+    "investing.com",
+    "simplywall.st",
+    "stocktitan.net",
+    "alphaspread.com",
+    "fintel.io",
+    "scribd.com",
+    "marketscreener.com",
+    "finance.yahoo.com",
+    "sustainabilityreports.com",
+    "financialfilings.com",
+    "annualreports.com",
+    "barrons.com",
+    "economist.com",
+    "nytimes.com",
+    "forbes.com"
+  ],
+
+  "rateLimitMsPerHost": {
+    "_comment": "Minimum interval (ms) between successive requests to a host. SEC Fair Access allows up to 10 req/s; 150ms (~6.7 req/s) is a conservative default well under the limit. Hosts not listed are not paced (interval 0).",
+    "sec.gov": 150,
+    "efts.sec.gov": 150
+  },
+
+  "budgetMultipliers": {
+    "_comment": "Per-document fetch budget multiplier (time ceiling and max bytes) by provenance class. Company-owned and regulatory documents are primary sources worth a larger budget; third-party is left unchanged at 1.0.",
+    "company-owned": 2.0,
+    "regulatory": 2.0,
+    "third-party": 1.0
+  }
+}

@@ -1808,6 +1808,11 @@ async function runFetchPhase(opts: {
           }
         }
       } catch (error: any) {
+        // Item 11e FIX3: carry the http status + blocking marker stamped on the
+        // error by fetchWithRetry (or the statusCode on a PermanentFetchError)
+        // through to the failed-fetch write path (persisted fail-open).
+        const _hs = (error as any).httpStatus ?? (error as any).statusCode ?? null;
+        const _bm = (error as any).blockingMarker ?? null;
         if (isOperationAbortedError(error)) {
           // CHANGE (operation-scoped cancellation, item 1/5) — the per-document
           // deadline elapsed and the operation was ABORTED (permit withdrawn/freed,
@@ -1817,27 +1822,27 @@ async function runFetchPhase(opts: {
           // old withTimeout→TimeoutError path did, losing recoverable documents).
           console.warn(`[${companyName}] Document fetch ABORTED at deadline (${PER_DOCUMENT_TIMEOUT_MS / 1000}s) — keeping retryable: ${doc.url.slice(0, 100)} (${error.reason ?? "deadline_elapsed"})`);
           if (docHost) hostFailHistory.set(docHost, (hostFailHistory.get(docHost) || 0) + 1);
-          await storage.recordFetchFailure(companyId, doc.url, "deadline_elapsed");
+          await storage.recordFetchFailure(companyId, doc.url, "deadline_elapsed", _hs, _bm);
         } else if (error instanceof TimeoutError) {
           console.warn(`[${companyName}] Document fetch TIMEOUT (${PER_DOCUMENT_TIMEOUT_MS / 1000}s) — marking dead: ${doc.url.slice(0, 100)}`);
-          await storage.recordFetchDead(companyId, doc.url, "timeout");
+          await storage.recordFetchDead(companyId, doc.url, "timeout", _hs, _bm ?? "timeout");
         } else if (error instanceof TransientFetchError) {
           console.warn(`[${companyName}] Transient fetch failure — keeping retryable: ${doc.url.slice(0, 100)} (${error.message})`);
           // Fix 2a: update in-run host failure history on transient failures too.
           if (docHost) hostFailHistory.set(docHost, (hostFailHistory.get(docHost) || 0) + 1);
-          await storage.recordFetchFailure(companyId, doc.url, "transient");
+          await storage.recordFetchFailure(companyId, doc.url, "transient", _hs, _bm);
         } else if (error instanceof PermanentFetchError) {
           // Classify the permanent failure by HTTP status
           const status = (error as any).statusCode;
           const reason = status === 401 ? "paywall_401" : status === 403 ? "blocked_403" : status === 404 ? "not_found_404" : "blocked_403";
           console.warn(`[${companyName}] Permanent fetch failure (${reason}) — marking dead: ${doc.url.slice(0, 100)} (${error.message})`);
-          await storage.recordFetchDead(companyId, doc.url, reason);
+          await storage.recordFetchDead(companyId, doc.url, reason, _hs, _bm);
         } else {
           // Unknown error — classify from message heuristics
           const msg = (error.message || "").toLowerCase();
           const reason = msg.includes("403") ? "blocked_403" : msg.includes("404") ? "not_found_404" : msg.includes("timeout") ? "timeout" : "transient";
           console.warn(`[${companyName}] Fetch failed (${reason}) for ${doc.url}: ${error.message}`);
-          await storage.recordFetchFailure(companyId, doc.url, reason);
+          await storage.recordFetchFailure(companyId, doc.url, reason, _hs, _bm);
         }
       }
     };
