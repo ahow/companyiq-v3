@@ -1,0 +1,47 @@
+-- scripts/seed/negative-domains-klover.sql
+--
+-- Framework-level DATA seed: add `klover.ai` to the negative_domains block-list
+-- of the relevant framework(s). klover.ai is an unrelated/junk domain that must
+-- never be counted as a company's own disclosure; the block mechanism lives in
+-- server/lib/negative-domain-policy.ts (+ Rule 0 in provenance.ts) and reads this
+-- DATA off the frameworks row.
+--
+-- ⚠️  DO NOT RUN AGAINST PRODUCTION WITHOUT OWNER APPROVAL.
+--     This is a seed/migration artifact only. Applying it to prod requires Andy's
+--     explicit go-ahead. Review the target framework id(s) first.
+--
+-- negative_domains is a text[]/jsonb array column on `frameworks`. This script is
+-- written to be idempotent and to PRESERVE any existing entries.
+--
+-- 1) Inspect current values before applying (recommended):
+--      SELECT id, name, negative_domains FROM frameworks WHERE is_active = true;
+--
+-- 2) Apply to a specific framework id (replace :fw_id). Idempotent: only adds
+--    'klover.ai' if it is not already present. Works whether the column is a
+--    Postgres text[] or a jsonb array — pick the matching block below.
+
+-- ---- Variant A: negative_domains is a Postgres text[] --------------------------
+-- UPDATE frameworks
+--    SET negative_domains =
+--        (SELECT ARRAY(SELECT DISTINCT unnest(COALESCE(negative_domains, '{}') || ARRAY['klover.ai'])))
+--  WHERE id = :fw_id
+--    AND NOT ('klover.ai' = ANY(COALESCE(negative_domains, '{}')));
+
+-- ---- Variant B: negative_domains is a jsonb array ------------------------------
+-- UPDATE frameworks
+--    SET negative_domains =
+--        COALESCE(negative_domains, '[]'::jsonb) || '["klover.ai"]'::jsonb
+--  WHERE id = :fw_id
+--    AND NOT (COALESCE(negative_domains, '[]'::jsonb) @> '["klover.ai"]'::jsonb);
+
+-- 3) Verify after applying:
+--      SELECT id, name, negative_domains FROM frameworks WHERE id = :fw_id;
+--
+-- Rollback (text[]):
+--   UPDATE frameworks
+--      SET negative_domains = ARRAY(SELECT x FROM unnest(negative_domains) x WHERE x <> 'klover.ai')
+--    WHERE id = :fw_id;
+-- Rollback (jsonb):
+--   UPDATE frameworks
+--      SET negative_domains = (negative_domains - 'klover.ai')
+--    WHERE id = :fw_id;
